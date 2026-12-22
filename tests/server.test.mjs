@@ -33,11 +33,11 @@ test('malformed requests get a clear error', async (t) => {
   assert.equal((await post({ id: 2, method: 'no/such' }, { session })).body.error.code, -32601);
 });
 
-test('one server lists desktop, browser and question tools, without internals', async (t) => {
+test('one server lists desktop, file and question tools, without internals', async (t) => {
   const { post, open, read } = await setup(t);
   const session = await open();
   const names = (await post({ id: 9, method: 'tools/list' }, { session })).body.result.tools.map((x) => x.name);
-  for (const name of ['desktop_find', 'desktop_click', 'desktop_batch', 'browser_open', 'ask_user']) assert.ok(names.includes(name), name);
+  for (const name of ['desktop_find', 'desktop_click', 'desktop_batch', 'files_copy', 'ask_user']) assert.ok(names.includes(name), name);
   assert.ok(!names.some((name) => /session|sandbox/.test(name)));
   assert.equal(read('powershell.log'), '', 'listing tools must not show the stop button');
 });
@@ -106,7 +106,7 @@ test('the stop button ends running work and keeps the session stopped', async (t
   assert.match(stopped.text, /pressed Stop/);
   await waitFor(() => !isAlive(pid), 'the agent to end');
   assert.match((await call(session, 'desktop_click')).text, /pressed Stop/);
-  assert.match((await call(session, 'browser_tabs')).text, /pressed Stop/);
+  assert.match((await call(session, 'files_list', { path: '/' })).text, /pressed Stop/);
   assert.match((await call(session, 'ask_user', { question: 'Go on?' })).text, /pressed Stop/);
 });
 

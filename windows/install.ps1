@@ -2,7 +2,6 @@
 # Settings from an earlier installation are kept unless they are passed again.
 param(
   [string]$TokenFile,
-  [string]$DownloadDir,
   [string]$LogFile,
   [string]$BindAddress,
   [int]$Port,
@@ -44,14 +43,6 @@ function Remove-Task($name) {
   if (Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue) { Unregister-ScheduledTask -TaskName $name -Confirm:$false }
 }
 
-function Find-Chrome {
-  $env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:LOCALAPPDATA |
-    Where-Object { $_ } |
-    ForEach-Object { Join-Path $_ 'Google\Chrome\Application\chrome.exe' } |
-    Where-Object { Test-Path $_ } |
-    Select-Object -First 1
-}
-
 function New-Token {
   $bytes = New-Object byte[] 32
   $random = [System.Security.Cryptography.RandomNumberGenerator]::Create()
@@ -77,7 +68,7 @@ try {
     Stop-Server
     if (Test-Path $App) { Remove-Item -Recurse -Force $App }
     Remove-Item -Force $Launcher -ErrorAction SilentlyContinue
-    Show-Message "Removed. Settings and the assistant's Chrome profile are still in $Root." 64
+    Show-Message "Removed. The settings are still in $Root." 64
     exit 0
   }
 
@@ -110,14 +101,14 @@ try {
     (Get-Content -LiteralPath $ConfigFile -Raw -Encoding UTF8 | ConvertFrom-Json).PSObject.Properties | ForEach-Object { $config[$_.Name] = $_.Value }
   }
   if ($TokenFile) { $config.tokenFile = $TokenFile }
-  if ($DownloadDir) { $config.downloadDir = $DownloadDir }
   if ($LogFile) { $config.logFile = $LogFile }
   if ($BindAddress) { $config.host = $BindAddress }
   if ($Port) { $config.port = $Port }
   $config.source = $Source
   $config.updateTask = $UpdateTaskName
   $config.language = (Get-UICulture).TwoLetterISOLanguageName
-  $config.chrome = [string](Find-Chrome)
+  # Left over from versions before 2.0, which had a Chrome of their own.
+  'chrome', 'chromeArgs', 'chromeProfile', 'downloadDir' | ForEach-Object { $config.Remove($_) }
   if (-not (Test-Path $config.tokenFile)) {
     if ($TokenFile) { throw "The token file does not exist: $TokenFile" }
     Write-Text $config.tokenFile (New-Token)

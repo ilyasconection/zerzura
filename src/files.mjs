@@ -200,13 +200,6 @@ export const createFiles = ({ config, log }) => {
         return { isError: true, text: error.name === 'AbortError' ? 'Stopped.' : error.message };
       }
     },
-    resolveFiles: (owner, list) => run(owner, async (signal) => {
-      if (!Array.isArray(list) || !list.length) throw new Error('paths must hold at least one path.');
-      const found = await existing(list, signal);
-      const folder = found.find(({ info }) => info.isDirectory());
-      if (folder) throw new Error(`${folder.path} is a folder. Give files.`);
-      return found.map(({ path }) => path);
-    }),
     cancel: (owner) => { for (const [controller, holder] of running) if (holder === owner) controller.abort(); },
     stop: () => { for (const controller of running.keys()) controller.abort(); },
   };

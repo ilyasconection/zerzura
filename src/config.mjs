@@ -9,16 +9,14 @@ const DEFAULTS = {
   port: 8791,
   language: 'en',
   powershell: 'powershell.exe',
-  // Minutes without a call before the desktop agent and Chrome are shut down.
-  // The MCP session itself stays valid; both start again on the next call.
+  // Minutes without a call before the desktop agent is shut down.
+  // The MCP session itself stays valid; the agent starts again on the next call.
   idleMinutes: 30,
   // Seconds after the last call before the stop button disappears.
   buttonSeconds: 90,
   updateTask: '',
   source: '',
   logFile: '',
-  chrome: '',
-  chromeArgs: [],
 };
 
 // The npm package ships a native binary per platform. Calling it directly means
@@ -39,8 +37,6 @@ export const loadConfig = (file) => {
   config.token = readFileSync(config.tokenFile, 'utf8').trim();
   if (config.token.length < 32) throw new Error('The access token must be at least 32 characters long.');
   config.dataDir = resolve(config.dataDir || dirname(file));
-  config.chromeProfile ||= join(config.dataDir, 'chrome-profile');
-  config.downloadDir ||= join(config.dataDir, 'downloads');
   config.agentCommand ||= [agentBinary()];
   config.version = readVersion(APP_DIR);
   return config;

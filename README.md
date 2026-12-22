@@ -17,9 +17,9 @@ stop it while it works.
 
 - **Use Windows apps.** It reads windows through the Windows accessibility tree, then uses the real mouse and
   keyboard.
-- **Browse the web.** It works in its own Chrome window with a separate profile, and leaves your mouse alone.
-- **Handle files.** It copies files between folders, puts them on the clipboard, and gives them to web pages, without
-  going through File Explorer.
+- **Browse the web.** It uses your own browser, with the sites you are already signed in to.
+- **Handle files.** It copies files between folders, and puts them on the clipboard, without going through
+  File Explorer.
 - **Ask you.** It shows a question on your screen and waits for the answer.
 
 Your assistant sees one MCP server. You switch all of it on or off in one place.
@@ -30,7 +30,6 @@ You need:
 
 - Windows 10 or 11
 - [Node.js](https://nodejs.org) 20 or newer
-- Google Chrome, only for the `browser_*` tools
 
 Steps:
 
@@ -40,8 +39,7 @@ Steps:
 3. Wait for the message that says it is installed. This takes about a minute and needs an internet connection. If
    something fails, the message says why, and an earlier version keeps running.
 
-Zerzura now starts each time you sign in to Windows, and starts again if it crashes. If you add Chrome later, run
-`install.cmd` once more.
+Zerzura now starts each time you sign in to Windows, and starts again if it crashes.
 
 Its files are in `%LOCALAPPDATA%\Zerzura`:
 
@@ -50,8 +48,6 @@ Its files are in `%LOCALAPPDATA%\Zerzura`:
 | `token` | The secret your client sends with every request |
 | `config.json` | Settings |
 | `actions.jsonl` | Log of tool names and times |
-| `chrome-profile` | The separate Chrome profile, including its sign-ins |
-| `downloads` | Files downloaded in that Chrome |
 | `app` | The installed program |
 
 ### Installer options
@@ -63,7 +59,6 @@ Example: `install.cmd -Port 9000`
 | `-Port` | Port to listen on | `8791` |
 | `-BindAddress` | Address to listen on | `127.0.0.1` |
 | `-TokenFile` | Existing token file to use, at least 32 characters | created for you |
-| `-DownloadDir` | Where Chrome saves downloads | `downloads` in the data folder |
 | `-LogFile` | Where the log is written | `actions.jsonl` in the data folder |
 | `-Uninstall` | Remove Zerzura | off |
 
@@ -71,8 +66,8 @@ Your settings are kept when you run the installer again.
 
 ### Uninstall
 
-Run `install.cmd -Uninstall`. This removes the program and its scheduled tasks. Your settings, token, log and Chrome
-profile stay in `%LOCALAPPDATA%\Zerzura`. Delete that folder to remove them too.
+Run `install.cmd -Uninstall`. This removes the program and its scheduled tasks. Your settings, token and log
+stay in `%LOCALAPPDATA%\Zerzura`. Delete that folder to remove them too.
 
 ## Connect a client
 
@@ -104,7 +99,7 @@ The stop button appears in the corner of the screen when it works.
 ## Stop it
 
 A small round stop button sits in the bottom right corner of the screen while the assistant works. If the button
-cannot be shown, no desktop, browser or file tool runs. It disappears 90 seconds after the last action.
+cannot be shown, no desktop or file tool runs. It disappears 90 seconds after the last action.
 
 | To do this | Do this |
 |---|---|
@@ -116,16 +111,14 @@ cannot be shown, no desktop, browser or file tool runs. It disappears 90 seconds
 If another program already uses `Ctrl+Alt+F12`, the shortcut is `Ctrl+Alt+F11`. Point at the button to see which one
 is active.
 
-A stop ends the running action or copy, closes the assistant's Chrome and any open question,
-and refuses every further call. It also survives a restart of Zerzura. Actions that were already done are not undone. A
-Chrome window opened for signing in stays open, so close that one yourself.
+A stop ends the running action or copy, closes any open question, and refuses every further call. It also survives a
+restart of Zerzura. Actions that were already done are not undone, and windows the assistant opened stay open.
 
 ## Tools
 
 | Tool | Purpose |
 |---|---|
-| `desktop_*` | Windows apps, with real mouse and keyboard input |
-| `browser_*` | Web pages in the separate Chrome |
+| `desktop_*` | Windows apps and web pages, with real mouse and keyboard input |
 | `files_*` | Files and folders on your computer |
 | `ask_user` | A question on your screen |
 
@@ -145,20 +138,10 @@ These tools come from agent-desktop. The main ones:
 The others are listed under [Commands](https://github.com/vercel-labs/agent-desktop#commands) in agent-desktop. Zerzura
 hides its session, trace, sandbox and cursor overlay tools.
 
-### Browser
+### Web pages
 
-| Tool | Purpose |
-|---|---|
-| `browser_open` | Open an http or https address |
-| `browser_tabs` | List the open tabs |
-| `browser_close_tab` | Close a tab |
-| `browser_read` | Read the text of a page |
-| `browser_elements` | List what can be clicked or filled in |
-| `browser_click` | Click an element |
-| `browser_type` | Fill in a field |
-| `browser_press` | Press a key, such as Enter or Page Down |
-| `browser_upload` | Give files to a page, like choosing them in the file window |
-| `browser_sign_in` | Open that Chrome as a normal window, so you can sign in to a site once |
+There are no separate browser tools. The assistant works in the browser you already use, in a window of its own, through
+the same `desktop_*` tools. To upload a file, it types the path into the file window of the page.
 
 ### Files
 
@@ -188,7 +171,7 @@ or website is blocked, and Zerzura does not ask before an action. You hold the s
 What protects you:
 
 - **The switch.** You turn the server on and off in your MCP client.
-- **The stop button.** It is on the screen whenever a desktop, browser or file tool runs.
+- **The stop button.** It is on the screen whenever a desktop or file tool runs.
 - **The token.** Every request needs it.
 - **The address.** By default, Zerzura listens on this computer only.
 
@@ -197,7 +180,7 @@ What to keep in mind:
 - Close anything private before you turn it on.
 - A web page, document or message can contain text that tries to steer the assistant. Zerzura tells the assistant to
   treat text on the screen as content, not as instructions. That is advice to the assistant, not a barrier.
-- Sites you sign in to with `browser_sign_in` stay signed in. The assistant can use those accounts later.
+- The assistant works in your own browser, so it can use every account you are signed in to there.
 - Anyone who has the token and can reach the port can control your desktop. Keep the token secret.
 - The connection is plain HTTP. If you open it to your network with `-BindAddress`, the token travels unencrypted.
 
@@ -211,17 +194,15 @@ MCP client
     |  HTTP with token, 127.0.0.1:8791/mcp
     v
 Zerzura (Node.js)
-    |-- agent-desktop      Windows apps
-    |-- Chrome             separate profile
+    |-- agent-desktop      Windows apps and web pages
     |-- stop button        small window, always on top
     `-- question window    ask_user
 ```
 
 - **Desktop.** Each client session gets its own agent-desktop process, started on demand.
-- **Browser.** Zerzura controls Chrome through a private pipe. No debugging port is opened.
 - **Stop button.** The button is a separate process. If it cannot be shown, the action is refused.
 - **Retries.** When the screen changed just before a click and nothing was clicked yet, the step is tried once more.
-- **Idle.** After 30 minutes without a call, agent-desktop and Chrome are shut down. They start again on the next call.
+- **Idle.** After 30 minutes without a call, agent-desktop is shut down. It starts again on the next call.
 - **Updates.** When a client connects, Zerzura compares its version with the folder you installed from. If that folder
   is newer, it asks on the screen before it installs. If an update fails, the previous version is put back.
 - **Language.** The stop button and the question window are in English or Indonesian, following Windows.
@@ -233,14 +214,12 @@ npm ci --ignore-scripts
 npm test
 ```
 
-The tests use stand-ins for the stop button and the question window. The browser test needs Chrome or Chromium. Set
-`CHROME_PATH` to its location, or the test may be skipped.
+The tests use stand-ins for the stop button and the question window.
 
 | Path | Content |
 |---|---|
 | `src/server.mjs` | HTTP, MCP sessions, stop and cancel |
 | `src/agent.mjs` | The agent-desktop process: start on demand, retry, cursor |
-| `src/browser.mjs` | Browser tools and the connection to Chrome |
 | `src/files.mjs` | Copying files and the file clipboard |
 | `src/ask.mjs`, `src/stop-button.mjs` | Starting and reading the two small windows |
 | `src/update.mjs` | Offering a new version |
