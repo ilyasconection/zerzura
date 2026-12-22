@@ -2,33 +2,88 @@
 
 # Zerzura
 
-Zerzura is an MCP server that lets an AI assistant use your Windows desktop: open apps, click, type, read windows and
-browse the web.
+![Windows 10 and 11](https://img.shields.io/badge/Windows-10%20%7C%2011-165c61?style=for-the-badge)
+![Any MCP client](https://img.shields.io/badge/MCP-any%20client-1d2350?style=for-the-badge)
+![Any AI model with tool calling](https://img.shields.io/badge/AI%20model-your%20choice-e2a233?style=for-the-badge)
+![Node.js 20 or newer](https://img.shields.io/badge/Node.js-20%2B-b4583a?style=for-the-badge)
+![MIT license](https://img.shields.io/badge/license-MIT-165c61?style=for-the-badge)
 
-The name comes from a legend. In it, Zerzura is a white city hidden in the Sahara. Its gate is shut, and the key lies
-in the beak of a carved bird. Here the gate is your desktop, and you hold the key: you turn the server on, and you can
-stop it while it works.
+**Let the AI you already use work in the Windows apps it could never reach.**
 
-[What it can do](#what-it-can-do) | [Install](#install) | [Connect a client](#connect-a-client) |
-[Stop it](#stop-it) | [Tools](#tools) | [Security](#security) | [How it works](#how-it-works) |
-[Development](#development)
+Some business apps have no CLI, API or official MCP server, yet the work has to be done in them. An AI assistant can
+explain that work, but it cannot do it. Zerzura closes that gap: it is an MCP server that gives the assistant the mouse,
+the keyboard and the screen of your Windows desktop. That is real access, so use it with care: you turn it on, and you
+can stop it at any time.
+
+<img src="assets/overview.svg" width="100%" alt="Any MCP client connects to Zerzura, which works in Windows apps, your browser, files and on-screen questions">
+
+[What it can do](#what-it-can-do) | [Works with](#works-with-the-ai-you-choose) | [Limits](#limits) |
+[Install](#install) | [Connect](#connect-a-client) | [Stop it](#stop-it) | [Tools](#tools) | [Security](#security) |
+[How it works](#how-it-works) | [Development](#development)
 
 ## What it can do
 
-- **Use Windows apps.** It reads windows through the Windows accessibility tree, then uses the real mouse and
-  keyboard.
-- **Browse the web.** It uses your own browser, with the sites you are already signed in to.
-- **Handle files.** It copies files between folders, and puts them on the clipboard, without going through
-  File Explorer.
-- **Ask you.** It shows a question on your screen and waits for the answer.
+| | Feature | For example |
+|---|---|---|
+| **Apps** | Opens apps, reads windows, clicks, types, drags, scrolls, uses menus and shortcuts | Enter orders in an accounting program that has no API |
+| **Web** | Works in your own browser, with the sites you are signed in to | Download a report, fill in a form, upload files |
+| **Files** | Lists and copies files, and puts them on the clipboard, without File Explorer | Collect files in one folder, paste them into a chat |
+| **Several steps at once** | Sends a series of steps in one call, and can stop at the first error | Fill in a whole form in one go |
+| **Screen** | Takes screenshots, reads and dismisses notifications, moves and resizes windows | Check the result before it goes on |
+| **Clipboard** | Reads and writes the clipboard | Move data from one app to another |
+| **Questions** | Shows a question on your screen, or reads it aloud, and waits | "Two customers have this name. Which one?" |
+| **Stop** | A stop button on the screen and a keyboard shortcut | Take over at once |
 
-Your assistant sees one MCP server. You switch all of it on or off in one place.
+You switch all of it on or off in one place.
+
+## Works with the AI you choose
+
+Zerzura is not tied to an AI provider. It speaks [MCP](https://modelcontextprotocol.io), an open standard, so the choice
+of model is up to your client: Claude, GPT, Gemini, or a model on your own computer.
+
+| You need | Details |
+|---|---|
+| A model with tool calling | Text is enough for most work, because windows are read as text. Screenshots need a model that can see images |
+| An MCP client that runs on your side | A desktop app, editor or command line tool that supports Streamable HTTP with a header of your own. For stdio only, use [a bridge](#connect-a-client) |
+| A Windows PC to work on | The client itself can run elsewhere |
+
+| Where the client runs | Address to use |
+|---|---|
+| The same Windows PC | `http://127.0.0.1:8791/mcp` |
+| A Docker container on that PC | `http://host.docker.internal:8791/mcp` |
+| A virtual machine or another computer | The address of the PC. Install with `-BindAddress`, and read [Security](#security) first |
+| A chat website in the cloud | Not possible directly: it cannot reach your PC, and Zerzura should not be put on the internet |
+
+**Tested:** real work with Claude Code; connecting with Gemini CLI, the official JavaScript and Python MCP SDKs, and
+`mcp-remote`. The other settings under [Connect a client](#connect-a-client) follow the documentation of each client.
+
+## Limits
+
+| Zerzura cannot | Why, or what to do |
+|---|---|
+| Run on macOS or Linux | It controls a Windows desktop only |
+| Work while the PC is locked, asleep or signed out | It needs the desktop you see. Keep the PC awake |
+| Control apps that run as administrator, or answer a UAC prompt | Windows blocks this. Do that step yourself |
+| Use `Ctrl+Alt+Delete` | Windows blocks this too |
+| Leave the mouse to you | You share one mouse and keyboard, so let it finish or press stop |
+| Read every app equally well | Games, drawing areas and remote sessions show Windows few or no elements. What is left is a screenshot and a click on a position, which is less exact |
+| Undo what it did | Check important steps, and have it ask you first |
+| Delete files with its file tools | Deliberate. It can still delete in an app, as you can |
+| Work on its own | It has no AI model and no schedule. Your client decides what happens and when |
+
+Good to know:
+
+- The first look at a browser window can take 10 to 25 seconds. After that it is faster.
+- An action that takes longer than 3 minutes is stopped. A question waits up to 15 minutes.
+- One copy holds up to 20,000 files.
+- Smart App Control, on some new Windows 11 PCs, can block the desktop engine because it is not signed.
+- An AI makes mistakes. Start with work that is easy to check and easy to correct.
 
 ## Install
 
 You need:
 
-- Windows 10 or 11
+- Windows 10 (version 1809 or newer) or Windows 11
 - [Node.js](https://nodejs.org) 20 or newer
 
 Steps:
@@ -71,9 +126,10 @@ stay in `%LOCALAPPDATA%\Zerzura`. Delete that folder to remove them too.
 
 ## Connect a client
 
-Zerzura works with [MCP](https://modelcontextprotocol.io) clients that support the Streamable HTTP transport. Where the
-settings file is, and what it is called, differs per client: look for "MCP servers" in its documentation. Many clients
-accept this form:
+You need the address `http://127.0.0.1:8791/mcp` and your token. The token is the text in `%LOCALAPPDATA%\Zerzura\token`:
+open that file with Notepad. Put it where the examples say `YOUR_TOKEN`, and never share or commit a file that holds it.
+
+Many clients accept this form:
 
 ```json
 {
@@ -82,16 +138,79 @@ accept this form:
       "type": "http",
       "url": "http://127.0.0.1:8791/mcp",
       "timeout": 960000,
-      "headers": { "Authorization": "Bearer <content of the token file>" }
+      "headers": { "Authorization": "Bearer YOUR_TOKEN" }
     }
   }
 }
 ```
 
-- Replace `<content of the token file>` with the text in `%LOCALAPPDATA%\Zerzura\token`. Open that file with Notepad.
-- `timeout` is in milliseconds. Without it, some clients give up after 60 seconds. That is too short for a question
-  on the screen, which can wait up to 15 minutes.
-- For a client in a Docker container on the same computer, use `http://host.docker.internal:8791/mcp`.
+In most clients `timeout` is in milliseconds. Without it, some clients give up after 60 seconds. That is too short for a question on the
+screen, which can wait up to 15 minutes.
+
+| Client | What is different |
+|---|---|
+| Claude Code | Nothing. Use the form above in `.mcp.json` |
+| Gemini CLI | `httpUrl` instead of `url`, and no `type` |
+| Cline | `"type": "streamableHttp"` |
+| LM Studio | No `type` |
+| VS Code | `servers` instead of `mcpServers`, in `mcp.json` |
+| Zed | `context_servers` instead of `mcpServers`, and no `type` |
+| Another client | Look for "MCP servers" in its documentation |
+
+<details>
+<summary><b>Codex CLI</b></summary>
+
+In `config.toml`:
+
+```toml
+[mcp_servers.zerzura]
+url = "http://127.0.0.1:8791/mcp"
+http_headers = { "Authorization" = "Bearer YOUR_TOKEN" }
+tool_timeout_sec = 960
+```
+
+</details>
+
+<details>
+<summary><b>opencode</b></summary>
+
+In `opencode.jsonc`:
+
+```json
+{
+  "mcp": {
+    "servers": {
+      "zerzura": {
+        "type": "remote",
+        "url": "http://127.0.0.1:8791/mcp",
+        "oauth": false,
+        "headers": { "Authorization": "Bearer YOUR_TOKEN" }
+      }
+    }
+  }
+}
+```
+
+</details>
+
+<details>
+<summary><b>Clients that only start local programs (stdio)</b></summary>
+
+Use [mcp-remote](https://www.npmjs.com/package/mcp-remote) as a bridge:
+
+```json
+{
+  "mcpServers": {
+    "zerzura": {
+      "command": "npx",
+      "args": ["-y", "mcp-remote", "http://127.0.0.1:8791/mcp", "--header", "Authorization:${ZERZURA_AUTH}"],
+      "env": { "ZERZURA_AUTH": "Bearer YOUR_TOKEN" }
+    }
+  }
+}
+```
+
+</details>
 
 Then turn on `zerzura` in the MCP menu of your client, and try it with a small request, such as "list my open windows".
 The stop button appears in the corner of the screen when it works.
@@ -124,7 +243,7 @@ restart of Zerzura. Actions that were already done are not undone, and windows t
 
 ### Desktop
 
-These tools come from agent-desktop. The main ones:
+More than 50 tools come from agent-desktop. The main ones:
 
 | Tool | Purpose |
 |---|---|
@@ -134,6 +253,7 @@ These tools come from agent-desktop. The main ones:
 | `desktop_type` | Type text key by key |
 | `desktop_set_value` | Fill in a field at once. Better for long text |
 | `desktop_batch` | Run several steps in one call |
+| `desktop_screenshot` | Take a picture of a window or a screen |
 
 The others are listed under [Commands](https://github.com/vercel-labs/agent-desktop#commands) in agent-desktop. Zerzura
 hides its session, trace, sandbox and cursor overlay tools.
@@ -188,6 +308,9 @@ The log holds tool names, times and whether a call succeeded. It never holds scr
 names.
 
 ## How it works
+
+The name comes from a legend. In it, Zerzura is a white city hidden in the Sahara. Its gate is shut, and the key lies in
+the beak of a carved bird. Here the gate is your desktop, and you hold the key.
 
 ```
 MCP client

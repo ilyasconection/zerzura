@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 640" role="img" aria-label="Any MCP client connects to Zerzura, which works in Windows apps, your browser, files and on-screen questions" font-family="Segoe UI, Helvetica, Arial, sans-serif">
+<rect width="1600" height="640" rx="28" fill="#f3e9d6"/>
+<text x="60" y="74" font-size="22" font-weight="700" fill="#165c61" text-anchor="start">YOUR AI</text>
+<text x="1080" y="74" font-size="22" font-weight="700" fill="#165c61" text-anchor="start">YOUR WINDOWS PC</text>
+<path d="M500 176H570V336H644" fill="none" stroke="#e2a233" stroke-width="6" stroke-linejoin="round"/>
+<path d="M500 336H570V336H644" fill="none" stroke="#e2a233" stroke-width="6" stroke-linejoin="round"/>
+<path d="M500 496H570V336H644" fill="none" stroke="#e2a233" stroke-width="6" stroke-linejoin="round"/>
+<rect x="60" y="108" width="440" height="136" rx="16" fill="#165c61"/>
+<text x="92" y="170" font-size="32" font-weight="700" fill="#f3e9d6" text-anchor="start">Any model</text><text x="92" y="209" font-size="22" font-weight="400" fill="#f3e9d6" text-anchor="start">with tool calling</text>
+<rect x="60" y="268" width="440" height="136" rx="16" fill="#165c61"/>
+<text x="92" y="330" font-size="32" font-weight="700" fill="#f3e9d6" text-anchor="start">Any MCP client</text><text x="92" y="369" font-size="22" font-weight="400" fill="#f3e9d6" text-anchor="start">over HTTP, or stdio with a bridge</text>
+<rect x="60" y="428" width="440" height="136" rx="16" fill="#165c61"/>
+<text x="92" y="490" font-size="32" font-weight="700" fill="#f3e9d6" text-anchor="start">Any place</text><text x="92" y="529" font-size="22" font-weight="400" fill="#f3e9d6" text-anchor="start">same PC, container, other computer</text>
+<path d="M956 336H1020V160H1080" fill="none" stroke="#e2a233" stroke-width="6" stroke-linejoin="round"/>
+<rect x="1080" y="108" width="460" height="105" rx="16" fill="#b4583a"/>
+<text x="1112" y="154" font-size="30" font-weight="700" fill="#ffffff" text-anchor="start">Windows apps</text><text x="1112" y="188" font-size="22" font-weight="400" fill="#ffffff" text-anchor="start">click, type, read windows</text>
+<path d="M956 336H1020V277H1080" fill="none" stroke="#e2a233" stroke-width="6" stroke-linejoin="round"/>
+<rect x="1080" y="225" width="460" height="105" rx="16" fill="#165c61"/>
+<text x="1112" y="271" font-size="30" font-weight="700" fill="#f3e9d6" text-anchor="start">Your browser</text><text x="1112" y="305" font-size="22" font-weight="400" fill="#f3e9d6" text-anchor="start">the sites you are signed in to</text>
+<path d="M956 336H1020V394H1080" fill="none" stroke="#e2a233" stroke-width="6" stroke-linejoin="round"/>
+<rect x="1080" y="342" width="460" height="105" rx="16" fill="#e2a233"/>
+<text x="1112" y="388" font-size="30" font-weight="700" fill="#1d2350" text-anchor="start">Files</text><text x="1112" y="422" font-size="22" font-weight="400" fill="#1d2350" text-anchor="start">list, copy, put on the clipboard</text>
+<path d="M956 336H1020V511H1080" fill="none" stroke="#e2a233" stroke-width="6" stroke-linejoin="round"/>
+<rect x="1080" y="459" width="460" height="105" rx="16" fill="#1d2350"/>
+<text x="1112" y="505" font-size="30" font-weight="700" fill="#f3e9d6" text-anchor="start">Questions</text><text x="1112" y="539" font-size="22" font-weight="400" fill="#f3e9d6" text-anchor="start">asks you, waits for the answer</text>
+<path d="M640 564V268A160 160 0 0 1 960 268V564Z" fill="#1d2350"/>
+<svg x="700" y="160" width="200" height="200" viewBox="0 0 512 512"><defs><clipPath id="zz-slab"><path d="M26 54L468 24L490 474L20 490Z"/></clipPath></defs>
+  <path d="M26 54L468 24L490 474L380 477.7L360 440L100 400L21.1 408Z" fill="#165c61"/>
+  <path d="M318 170C286 84 196 40 84 12C120 74 118 200 222 300Z" fill="#e2a233"/>
+  <g clip-path="url(#zz-slab)">
+  <path d="M372 520V454C430 424 470 398 520 366V520Z" fill="#b4583a"/>
+  <circle cx="383" cy="167" r="53" fill="#f2391b"/>
+  <path d="M0 400C116 366 150 246 248 172C294 136 350 108 414 110C364 126 328 152 302 194C340 208 382 220 428 220C390 240 356 240 336 264C314 298 372 356 390 520H330L300 440L150 420L0 446Z" fill="#f3e9d6"/>
+  <path d="M0 434C104 414 164 320 236 306C312 294 340 404 346 520H278L250 450L120 436L0 470Z" fill="#e2a233"/>
+  <path d="M0 458C90 444 134 378 196 368C262 360 288 436 294 520H218L196 474L90 468L0 490Z" fill="#b4583a"/>
+  <path d="M0 480C70 470 100 430 150 424C204 420 226 464 232 520H0Z" fill="#1d2350"/>
+  </g></svg>
+<text x="800" y="416" font-size="38" font-weight="700" fill="#f3e9d6" text-anchor="middle">Zerzura</text>
+<text x="800" y="458" font-size="22" font-weight="400" fill="#f3e9d6" text-anchor="middle">You turn it on</text>
+<text x="800" y="490" font-size="22" font-weight="400" fill="#f3e9d6" text-anchor="middle">A token on every request</text>
+<text x="800" y="522" font-size="22" font-weight="400" fill="#f3e9d6" text-anchor="middle">A stop button on screen</text>
+</svg>
