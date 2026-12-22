@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Zerzura">
+  <defs><clipPath id="zi-slab"><path d="M10 40L484 14L502 478L6 502Z"/></clipPath></defs>
+  <path d="M10 40L484 14L502 478L380 483.9L350 430L60 390L7.5 388Z" fill="#165c61"/>
+  <circle cx="394" cy="156" r="86" fill="#f2391b"/>
+  <g clip-path="url(#zi-slab)">
+  <path d="M0 380C112 344 150 220 226 152C280 104 346 56 432 46C376 90 322 132 286 190C330 218 384 240 450 248C400 288 344 278 322 306C308 346 374 404 390 520H282L250 440L120 440L0 478Z" fill="#f3e9d6"/>
+  <path d="M0 460C90 440 130 340 196 334C270 330 292 430 298 520H0Z" fill="#e2a233"/>
+  </g>
+</svg>
