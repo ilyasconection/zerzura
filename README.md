@@ -54,8 +54,8 @@ of model is up to your client: Claude, GPT, Gemini, or a model on your own compu
 | A virtual machine or another computer | The address of the PC. Install with `-BindAddress`, and read [Security](#security) first |
 | A chat website in the cloud | Not possible directly: it cannot reach your PC, and Zerzura should not be put on the internet |
 
-**Tested:** real work with Claude Code; connecting with Gemini CLI, the official JavaScript and Python MCP SDKs, and
-`mcp-remote`. The other settings under [Connect a client](#connect-a-client) follow the documentation of each client.
+**Tested:** real work with Claude Code; connecting with Codex CLI, Gemini CLI, the official JavaScript and Python MCP
+SDKs, and `mcp-remote`. The other settings under [Connect a client](#connect-a-client) follow the documentation of each client.
 
 ## Limits
 
