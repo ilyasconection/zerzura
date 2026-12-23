@@ -21,6 +21,10 @@ use crate::rules::{self, Target};
 use crate::{Desktop, input};
 
 impl Apps for Desktop {
+    fn started(&self, pid: u32) -> Option<u64> {
+        let process = unsafe { Owned::new(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?) };
+        start_of(*process)
+    }
     fn launch(&self, launch: &Launch) -> Result<Option<u32>> {
         let app = launch.app.trim();
         if app.is_empty() || app.contains(['\0', '"']) || launch.args.iter().any(|arg| arg.contains('\0')) {
@@ -327,6 +331,12 @@ pub fn is_ours(pid: u32) -> bool {
     runs_zerzura(pid) == Some(true)
 }
 
+fn start_of(process: HANDLE) -> Option<u64> {
+    let [mut started, mut ended, mut in_system, mut in_program] = [FILETIME::default(); 4];
+    unsafe { GetProcessTimes(process, &mut started, &mut ended, &mut in_system, &mut in_program) }.ok()?;
+    Some(u64::from(started.dwHighDateTime) << 32 | u64::from(started.dwLowDateTime))
+}
+
 /// The same, or `None` when Windows does not tell.
 pub fn runs_zerzura(pid: u32) -> Option<bool> {
     static KNOWN: LazyLock<Running> = LazyLock::new(Running::default);
@@ -334,9 +344,7 @@ pub fn runs_zerzura(pid: u32) -> Option<bool> {
         return Some(true);
     }
     let process = unsafe { Owned::new(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?) };
-    let [mut started, mut ended, mut in_system, mut in_program] = [FILETIME::default(); 4];
-    unsafe { GetProcessTimes(*process, &mut started, &mut ended, &mut in_system, &mut in_program) }.ok()?;
-    let started = u64::from(started.dwHighDateTime) << 32 | u64::from(started.dwLowDateTime);
+    let started = start_of(*process)?;
     KNOWN.is_zerzura(pid, started, || program_file(*process).map(PathBuf::from))
 }
 

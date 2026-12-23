@@ -48,6 +48,8 @@ fn main() -> ExitCode {
         Command::Uninstall { quiet } => manage::uninstall(quiet),
         #[cfg(windows)]
         Command::Mode => manage::mode(),
+        #[cfg(windows)]
+        Command::Secrets { folder } => manage::secrets(folder.as_deref()),
         #[cfg(not(windows))]
         _ => Err(not_here()).inspect_err(|e| say(&e.message)),
     });

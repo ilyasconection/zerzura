@@ -2,24 +2,31 @@
 //! it is hidden where it is read, before anything is searched, compared or told, and its field is covered in pictures.
 
 use std::collections::{HashMap, HashSet};
+use std::fs;
 use std::hash::{BuildHasher, RandomState};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use serde::{Deserialize, Serialize};
+
 use crate::consent::Seal;
-use crate::mode::{drawn, takes_text};
+use crate::mode::{
+    drawn, has_script, is_browser, is_menu, is_on_site, is_script, leads_to_page_tools, may_choose_page_tools, opener_of_browser,
+    opens_menu, opens_page_tools, page_around, takes_text,
+};
 use crate::platform::*;
 use crate::strings::is_unseen;
 use crate::{Error, ErrorKind, Result, lock};
 
 const HIDDEN: &str = "[secret]";
-/// Shorter ones are found by chance in every other answer.
-const SHORTEST: usize = 4;
+/// Shorter ones are found by chance in other answers, and one text can hold all of them: what is hidden in it is the answer.
+const SHORTEST: usize = 6;
 /// From this length on, a text is recognised however it is spaced, for example when a picture was read. Shorter ones
 /// must be more than digits: one text can hold every number of that length, and what is hidden in it is the answer.
 const LONG: usize = 8;
+pub const TOO_SHORT: &str = "it has fewer than 6 characters, or only digits and fewer than 8";
 /// Pixels around a covered field.
 const EDGE: i32 = 2;
 
@@ -27,6 +34,13 @@ const PRIME: u64 = (1 << 61) - 1;
 
 fn step(sum: u64, base: u64, add: u64) -> u64 {
     ((u128::from(sum) * u128::from(base) + u128::from(add)) % u128::from(PRIME)) as u64
+}
+
+/// Whether a text is long enough to be told from others.
+pub fn can_be_hidden(value: &str) -> bool {
+    let seen = || value.chars().filter(|letter| !letter.is_whitespace() && !is_unseen(*letter));
+    let count = seen().count();
+    count >= SHORTEST && (count >= LONG || !seen().all(char::is_numeric))
 }
 
 /// Recognises a text without keeping it.
@@ -158,10 +172,11 @@ impl Marks {
         if !any_spaces {
             letters_of = letters(value.trim(), Spelling::Plain, false);
         }
-        let seen = || value.chars().filter(|letter| !letter.is_whitespace() && !is_unseen(*letter));
-        let count = seen().count();
-        let enough = count >= SHORTEST && (count >= LONG || !seen().all(char::is_numeric));
-        enough.then(|| Mark { length: letters_of.len(), any_spaces, sum: self.sum(letters_of.iter().map(|letter| letter.value)) })
+        can_be_hidden(value).then(|| Mark {
+            length: letters_of.len(),
+            any_spaces,
+            sum: self.sum(letters_of.iter().map(|letter| letter.value)),
+        })
     }
 
     /// Where the marked texts are, in order and without overlaps.
@@ -223,6 +238,8 @@ struct Cover {
     place: Rect,
     /// Nobody else needs the element anymore.
     let_go: bool,
+    /// It was filled in before Zerzura started, and may have moved since.
+    is_old: bool,
 }
 
 impl Cover {
@@ -233,7 +250,8 @@ impl Cover {
     /// Whether this looks like the same field.
     fn is_it(&self, element: &Element) -> bool {
         let same_id = !self.native_id.is_empty() && element.native_id == self.native_id;
-        same_id && takes_text(element) || element.states.password && !element.bounds.intersect(&self.place).is_empty()
+        let may_be_there = self.is_old && self.native_id.is_empty() || !element.bounds.intersect(&self.place).is_empty();
+        same_id && takes_text(element) || element.states.password && may_be_there
     }
 
     /// Whether this is the field, or one that took its place, whatever it calls itself now. One around it is not.
@@ -262,8 +280,9 @@ pub enum Deed<'a> {
     Type(&'a str),
     Press(&'a [Key]),
     Drag,
-    /// Or whatever else an element does that a click could do.
     Click(MouseButton),
+    /// Whatever else an element does that a left click could do.
+    Act,
 }
 
 /// Where a deed goes.
@@ -273,6 +292,15 @@ pub enum Goal {
     Place(Point),
     /// To whatever has the focus.
     Focus,
+}
+
+/// A menu that may be open in a browser. It does not always tell.
+struct Menu {
+    pid: u32,
+    /// How many of them may be open, one from the other. Escape closes the last one.
+    depth: usize,
+    /// The click that goes on now lands elsewhere.
+    ends_with_click: bool,
 }
 
 /// A filled field that is there now.
@@ -316,7 +344,7 @@ impl Deed<'_> {
     /// Whether all it can do is work with the page it goes to. This says what is allowed, because nobody knows all that is not.
     fn stays_in_the_page(self) -> bool {
         match self {
-            Self::Type(_) | Self::Click(MouseButton::Left) => true,
+            Self::Type(_) | Self::Click(MouseButton::Left) | Self::Act => true,
             Self::Click(_) | Self::Drag => false,
             Self::Press([Key::Control, Key::Char('a' | 'A')]) => true,
             Self::Press([held @ .., last]) => {
@@ -331,17 +359,11 @@ impl Deed<'_> {
     /// The tools for makers of web pages and scripts read a field however it is hidden.
     fn looks_into_the_page(self) -> bool {
         match self {
-            Self::Drag | Self::Click(_) => false,
-            Self::Type(text) => {
-                let typed = text.chars().filter(|letter| !letter.is_whitespace() && !letter.is_control() && !is_unseen(*letter));
-                typed.take(11).collect::<String>().eq_ignore_ascii_case("javascript:")
+            Self::Drag | Self::Click(_) | Self::Act => false,
+            Self::Type(text) => is_script(text),
+            Self::Press(keys) => {
+                opens_page_tools(keys) || matches!(keys.last(), Some(Key::Char('u' | 'U'))) && keys.contains(&Key::Control)
             }
-            Self::Press(keys) => match keys.last() {
-                Some(Key::F(12)) => true,
-                Some(Key::Char('u' | 'U')) => keys.contains(&Key::Control),
-                Some(Key::Char('i' | 'I' | 'j' | 'J' | 'c' | 'C')) => keys.contains(&Key::Control) && keys.contains(&Key::Shift),
-                _ => false,
-            },
         }
     }
 }
@@ -356,6 +378,37 @@ pub struct Guard {
     origins: Mutex<HashMap<ElementId, WindowId>>,
     /// Whether a secret was filled in since the start.
     has_filled: AtomicBool,
+    /// Where scripts may have been left that wait for a secret.
+    scripts: Mutex<Vec<Scripts>>,
+    menu: Mutex<Option<Menu>>,
+    /// What must still be known after a restart.
+    file: Option<PathBuf>,
+}
+
+/// A program where a script was run, or could have been.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+struct Scripts {
+    pid: u32,
+    /// Another program can get the same number later.
+    started: Option<u64>,
+}
+
+/// What is written down. Nothing of a secret is in it.
+#[derive(Default, Serialize, Deserialize)]
+struct Known {
+    fields: Vec<FilledBefore>,
+    scripts: Vec<Scripts>,
+}
+
+/// A filled field, for when Zerzura starts anew while the form is still there.
+#[derive(Serialize, Deserialize)]
+struct FilledBefore {
+    pid: Option<u32>,
+    started: Option<u64>,
+    window: u64,
+    on_page: bool,
+    native_id: String,
+    place: [i32; 4],
 }
 
 /// A recording, and that everybody else knows of it.
@@ -411,7 +464,226 @@ impl Guard {
             films: Mutex::default(),
             origins: Mutex::default(),
             has_filled: AtomicBool::new(false),
+            scripts: Mutex::default(),
+            menu: Mutex::default(),
+            file: None,
         }
+    }
+
+    /// Writes down which fields are filled, and goes on covering those from before that are still there.
+    pub fn known_in(mut self, file: PathBuf) -> Self {
+        let known: Known = fs::read_to_string(&file).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
+        // The list of windows does not hold those on another virtual desktop.
+        let still_runs = |pid: u32, started: Option<u64>| started.is_none() || self.system.started(pid) == started;
+        let fields = known.fields.into_iter().filter(|field| field.pid.is_some_and(|pid| still_runs(pid, field.started)));
+        let covers = fields.map(|field| Cover {
+            pid: field.pid,
+            window: WindowId(field.window),
+            on_page: field.on_page,
+            element: None,
+            native_id: field.native_id,
+            place: Rect { left: field.place[0], top: field.place[1], right: field.place[2], bottom: field.place[3] },
+            let_go: true,
+            is_old: true,
+        });
+        let covers: Vec<_> = covers.collect();
+        self.has_filled = AtomicBool::new(!covers.is_empty());
+        self.covers = Mutex::new(covers);
+        let scripts = known.scripts.into_iter().filter(|scripts| still_runs(scripts.pid, scripts.started));
+        self.scripts = Mutex::new(scripts.collect());
+        self.file = Some(file);
+        self
+    }
+
+    fn write_down(&self) {
+        let Some(file) = &self.file else { return };
+        // Held while writing, so an older list never replaces a newer one.
+        let covers = lock(&self.covers);
+        let fields = covers.iter().map(|cover| FilledBefore {
+            pid: cover.pid,
+            started: cover.pid.and_then(|pid| self.system.started(pid)),
+            window: cover.window.0,
+            on_page: cover.on_page,
+            native_id: cover.native_id.clone(),
+            place: [cover.place.left, cover.place.top, cover.place.right, cover.place.bottom],
+        });
+        let known = Known { fields: fields.collect(), scripts: lock(&self.scripts).clone() };
+        let new = PathBuf::from(format!("{}.new", file.display()));
+        // Only a restart needs it, and until then everything is known here.
+        let _ = serde_json::to_vec(&known)
+            .map_err(io::Error::from)
+            .and_then(|text| fs::write(&new, text))
+            .and_then(|()| fs::rename(&new, file));
+    }
+
+    /// Whether this can run a script in a browser: with its tools, or as an address. That can be put together from parts and
+    /// chosen from the list below the field, so what the field holds counts, whatever is done next.
+    fn may_leave_a_script(&self, deed: Deed, goal: Goal, path: &[Element], has_menu: bool, is_in_front: bool) -> Result<bool> {
+        let holds = |path: &[Element], text: &str| {
+            let held = path.first().filter(|field| takes_text(field)).map_or("", |field| &field.value);
+            has_script(held, text) && !is_on_site(path)
+        };
+        Ok(match deed {
+            Deed::Press(keys) => may_choose_page_tools(keys, path, has_menu) || holds(path, ""),
+            Deed::Type(text) => {
+                let has_menu = has_menu && matches!(goal, Goal::Focus);
+                may_choose_page_tools(&[Key::Char('a')], path, has_menu) || holds(path, text)
+            }
+            // Before a click, something else may still have the focus.
+            Deed::Click(_) | Deed::Act | Deed::Drag => leads_to_page_tools(path) || is_in_front && holds(&self.way_to(Goal::Focus)?, ""),
+        })
+    }
+
+    /// Empty when nothing is there any more.
+    fn way_to(&self, goal: Goal) -> Result<Vec<Element>> {
+        match self.path_to(goal) {
+            Err(e) if !is_gone(&e) => Err(e),
+            path => Ok(path.ok().flatten().unwrap_or_default()),
+        }
+    }
+
+    pub fn has_menu(&self, pid: u32) -> bool {
+        lock(&self.menu).as_ref().is_some_and(|menu| menu.pid == pid)
+    }
+
+    /// Whether these keys may choose the tools of this browser from a menu.
+    pub fn may_choose_page_tools(&self, pid: u32, keys: &[Key], focused: Option<&Element>) -> bool {
+        let has_menu = self.has_menu(pid);
+        let is_likely = has_menu || focused.is_some_and(|element| matches!(element.role, Role::Menu | Role::MenuItem));
+        let path = || self.path_to(Goal::Focus).ok().flatten().unwrap_or_else(|| focused.cloned().into_iter().collect());
+        is_likely && may_choose_page_tools(keys, &path(), has_menu)
+    }
+
+    /// Follows what this does with the menus of a browser. When in doubt, one is still open.
+    fn follow_menu(&self, pid: u32, deed: Deed, path: &[Element]) {
+        let mut menu = lock(&self.menu);
+        let depth = menu.as_ref().filter(|menu| menu.pid == pid).map_or(0, |menu| menu.depth);
+        let opener = opener_of_browser(path);
+        let is_entry = opener.is_some_and(is_menu);
+        let opens = opener.is_some_and(|opener| is_menu(opener) || opener.states.expanded == Some(false));
+        let depth = match deed {
+            Deed::Press([Key::Escape]) => depth.saturating_sub(1),
+            // This menu tells what is chosen, also when it belongs to the page itself.
+            Deed::Press([Key::Enter | Key::Space]) if path.iter().any(is_menu) && !is_entry => 0,
+            Deed::Press([Key::Right]) if depth > 0 => depth + 1,
+            // Another one takes the place of the one before, but not when it is opened from there.
+            Deed::Click(MouseButton::Right) if path.is_empty() || path.iter().any(is_menu) => depth + 1,
+            Deed::Click(MouseButton::Right) => 1,
+            Deed::Press(keys) if opens_menu(keys) => depth.max(1),
+            Deed::Click(_) | Deed::Act | Deed::Press([Key::Enter | Key::Space]) if is_entry => depth + 1,
+            Deed::Click(_) | Deed::Act | Deed::Press([Key::Enter | Key::Space | Key::Down | Key::Up]) if opens && !is_entry => depth.max(1),
+            _ => depth,
+        };
+        let is_click = matches!(deed, Deed::Click(MouseButton::Left | MouseButton::Middle));
+        if depth > 0 {
+            *menu = Some(Menu { pid, depth, ends_with_click: is_click && !opens && !path.is_empty() });
+        } else if menu.as_ref().is_some_and(|menu| menu.pid == pid) {
+            *menu = None;
+        }
+    }
+
+    /// To be called when a single click is done. One that fails closes no menu, and a second one may open it again.
+    pub fn clicked(&self) {
+        lock(&self.menu).take_if(|menu| menu.ends_with_click);
+    }
+
+    /// Remembers it when this may leave a script in a program. It would read a secret that is filled in later, also one that is
+    /// only kept from then on.
+    fn note_scripts(&self, window: Option<WindowId>, deed: Deed, goal: Goal) -> Result<()> {
+        let all = self.system.windows().map_err(nothing_done)?;
+        let front = self.system.foreground().map_err(nothing_done)?;
+        // An open menu is a window that is not listed. It belongs to the one in front.
+        let of = |id: Option<WindowId>| all.iter().find(|other| Some(other.id) == id);
+        let Some(window) = of(window).or_else(|| of(front)) else { return Ok(()) };
+        let with_tools = matches!(deed, Deed::Press(keys) if opens_page_tools(keys));
+        if !is_browser(&window.app) {
+            if with_tools {
+                self.note(window.pid);
+            }
+            return Ok(());
+        }
+        let may_leave_one = || {
+            let path = self.way_to(if matches!(deed, Deed::Press(_)) { Goal::Focus } else { goal })?;
+            let may = self.may_leave_a_script(deed, goal, &path, self.has_menu(window.pid), front == Some(window.id))?;
+            self.follow_menu(window.pid, deed, &path);
+            Ok(may)
+        };
+        // Without any secret, nobody has to wait for an app that does not tell. It counts as if there was a script.
+        let is_needed = !lock(&self.marks).all.is_empty();
+        if with_tools || may_leave_one().or_else(|e| if is_needed { Err(e) } else { Ok(true) })? {
+            self.note(window.pid);
+        }
+        Ok(())
+    }
+
+    fn note(&self, pid: u32) {
+        let new = Scripts { pid, started: self.system.started(pid) };
+        let mut scripts = lock(&self.scripts);
+        if !scripts.contains(&new) {
+            scripts.retain(|known| known.pid != pid);
+            scripts.push(new);
+            drop(scripts);
+            self.write_down();
+        }
+    }
+
+    /// Refuses what [`Guard::check_deed`] refuses at one of the ends.
+    pub fn check_drag(&self, from: Point, to: Point) -> Result<()> {
+        let mut windows = Vec::new();
+        for end in [from, to] {
+            let window = self.system.window_at(end)?;
+            self.check_deed(window, Deed::Drag, Goal::Place(end))?;
+            windows.push(window);
+        }
+        // A script that is dragged from a page to the bookmarks only waits for a click.
+        let is_page = |end| self.path_to(Goal::Place(end)).ok().flatten().map(|path| page_around(&path).is_some());
+        let all = self.system.windows().map_err(nothing_done)?;
+        let over = all.iter().find(|window| Some(window.id) == windows[1]).filter(|window| is_browser(&window.app));
+        // Tabs and bookmarks are moved around in the same window.
+        let stays = || windows[0] == windows[1] && is_page(from) == Some(false);
+        if let Some(over) = over.filter(|_| is_page(to) != Some(true) && !stays()) {
+            self.note(over.pid);
+        }
+        Ok(())
+    }
+
+    /// Fails when a script may wait in the program of this window for what is filled in.
+    pub fn check_no_scripts(&self, window: WindowId) -> Result<()> {
+        let refused = |text: &str| Err(Error::new(ErrorKind::Denied, format!("{text} Nothing was filled in.")));
+        let all = self.system.windows()?;
+        let Some(pid) = all.iter().find(|other| other.id == window).map(|window| window.pid) else {
+            return refused("The window of this field is not there now.");
+        };
+        // They can also be opened by somebody else, and in a window of their own.
+        let are_open = all.iter().any(|other| other.pid == pid && other.title.starts_with("DevTools"));
+        let was_run = |known: &Scripts| known.pid == pid && (known.started.is_none() || known.started == self.system.started(pid));
+        if are_open || lock(&self.scripts).iter().any(was_run) {
+            return refused(
+                "The tools for makers of web pages were opened in this browser, or a script was run. It could still be there and read what \
+is filled in. The browser must be closed completely first, with all its windows and its icon near the clock. Ask the user before you do that.",
+            );
+        }
+        Ok(())
+    }
+
+    /// Whether this is on the page of a website, where an address is only text.
+    pub fn is_on_site(&self, goal: Goal) -> bool {
+        self.path_to(goal).ok().flatten().is_some_and(|path| is_on_site(&path))
+    }
+
+    /// Nothing when nothing has the focus.
+    fn path_to(&self, goal: Goal) -> Result<Option<Vec<Element>>> {
+        let path = match goal {
+            Goal::Element(element) => self.system.path(element),
+            Goal::Place(at) => self.system.path_at(at),
+            Goal::Focus => {
+                let Some(focused) = self.system.focused().map_err(nothing_done)? else { return Ok(None) };
+                let path = self.system.path(focused.id);
+                self.system.forget(&[focused.id]);
+                path
+            }
+        };
+        path.map(Some).map_err(nothing_done)
     }
 
     /// The desktop as it is. Nothing of it may get into an answer.
@@ -423,10 +695,8 @@ impl Guard {
     pub fn hide_from_now_on(&self, value: &str) -> Result<()> {
         let mut marks = lock(&self.marks);
         let mark = marks.of(value).ok_or_else(|| {
-            let text = format!(
-                "This value is too short to be kept out of answers: it has fewer than {SHORTEST} characters, or only digits and fewer than \
-{LONG}. Nothing was filled in. Ask the user to type it."
-            );
+            let text =
+                format!("This value is too short to be kept out of answers: {TOO_SHORT}. Nothing was filled in. Ask the user to type it.");
             Error::new(ErrorKind::Unsupported, text)
         })?;
         if !marks.all.contains(&mark) {
@@ -465,10 +735,14 @@ with record_stop first. If it is not yours, tell the user.";
                 native_id: field.native_id.clone(),
                 place: field.bounds,
                 let_go: false,
+                is_old: false,
             });
         }
         drop(covers);
         self.has_filled.store(true, Ordering::Relaxed);
+        if is_new {
+            self.write_down();
+        }
         // Only now, so a recording that starts at the same moment finds either this cover or is found here.
         self.check_not_filmed(window).map(|()| is_new)
     }
@@ -476,13 +750,17 @@ with record_stop first. If it is not yours, tell the user.";
     /// Nothing was filled in there after all.
     pub fn uncover(&self, field: ElementId) {
         lock(&self.covers).retain(|cover| cover.element != Some(field));
+        self.write_down();
     }
 
     /// Refuses what could bring a filled secret out of its field.
     pub fn check_deed(&self, window: Option<WindowId>, deed: Deed, goal: Goal) -> Result<()> {
         self.check_goal(window, deed, goal)?;
         // A click, or a letter in a menu, can be a "Paste" that nobody can tell from anything else.
-        if self.has_filled.load(Ordering::Relaxed) { self.check_paste() } else { Ok(()) }
+        if self.has_filled.load(Ordering::Relaxed) {
+            self.check_paste()?;
+        }
+        self.note_scripts(window, deed, goal)
     }
 
     fn check_goal(&self, window: Option<WindowId>, deed: Deed, goal: Goal) -> Result<()> {
@@ -506,7 +784,7 @@ with record_stop first. If it is not yours, tell the user.";
         if filled.is_empty() || on_page && deed.closes() {
             return Ok(());
         }
-        let is_click = matches!(deed, Deed::Click(MouseButton::Left));
+        let is_click = matches!(deed, Deed::Click(MouseButton::Left) | Deed::Act);
         if !is_click && (filled.iter().any(|field| !field.hides) || self.is_shown(window)?) {
             return refused(
                 "A secret that was filled in is shown as plain text in this app. Hide it again first, most often with the button that showed \
@@ -531,17 +809,8 @@ of the app is closed, such as the address bar, menus, right clicks and its other
     /// Whether this goes to the pages of these fields. Not when one of them is on a page nobody can tell.
     fn is_inside(&self, filled: &[Filled], window: Option<WindowId>, goal: Goal) -> Result<bool> {
         let Some(window) = window.filter(|_| filled.iter().all(|field| !field.on_page || field.page.is_some())) else { return Ok(false) };
-        let path = match goal {
-            Goal::Element(element) => self.system.path(element),
-            Goal::Place(at) => self.system.path_at(at),
-            Goal::Focus => {
-                let Some(focused) = self.system.focused().map_err(nothing_done)? else { return Ok(false) };
-                let path = self.system.path(focused.id);
-                self.system.forget(&[focused.id]);
-                path
-            }
-        };
-        let page = page_of(window, &path.map_err(nothing_done)?);
+        let Some(path) = self.path_to(goal)? else { return Ok(false) };
+        let page = page_of(window, &path);
         Ok(page.is_some() && filled.iter().any(|field| field.page == page))
     }
 
@@ -668,7 +937,7 @@ Try again.";
         let mut covers = self.located(window);
         let elements = read()?;
         covers.extend(self.located(window));
-        if lock(&self.marks).all.is_empty() {
+        if covers.is_empty() && lock(&self.marks).all.is_empty() {
             return Ok(elements);
         }
         Ok(elements.into_iter().map(|element| self.hide_in(element, &covers)).collect())
@@ -745,7 +1014,7 @@ Try again.";
             Err(e) if is_gone(&e) => Vec::new(),
             Err(_) => return None,
         };
-        let (mut places, mut unused) = (Vec::new(), Vec::new());
+        let (mut places, mut unused, mut is_changed) = (Vec::new(), Vec::new(), false);
         for element in all {
             let shows = self.holds(&element.value) || self.holds(&element.name);
             let mut covers = lock(&self.covers);
@@ -757,13 +1026,18 @@ Try again.";
                 if let Some(cover) = covers.iter_mut().find(is_lost) {
                     let Element { id, native_id, bounds, .. } = element;
                     let (pid, on_page) = (cover.pid, cover.on_page);
-                    *cover = Cover { pid, window: window.id, on_page, element: Some(id), native_id, place: bounds, let_go: true };
+                    let (window, element) = (window.id, Some(id));
+                    *cover = Cover { pid, window, on_page, element, native_id, place: bounds, let_go: true, is_old: false };
+                    is_changed = true;
                     continue;
                 }
             }
             unused.push(element.id);
         }
         self.system.forget(&unused);
+        if is_changed {
+            self.write_down();
+        }
         Some(places)
     }
 
@@ -933,6 +1207,9 @@ impl Apps for Guard {
     fn launch(&self, launch: &Launch) -> Result<Option<u32>> {
         self.system.launch(launch)
     }
+    fn started(&self, pid: u32) -> Option<u64> {
+        self.system.started(pid)
+    }
 }
 
 impl Recorder for Guard {
@@ -1044,6 +1321,16 @@ mod tests {
     }
 
     #[test]
+    fn what_is_too_short_to_be_hidden_is_told_in_numbers() {
+        assert_eq!(TOO_SHORT, format!("it has fewer than {SHORTEST} characters, or only digits and fewer than {LONG}"));
+        for (value, fits) in
+            [("abc", false), ("a b c", false), ("abcde", false), ("abcdef", true), ("1234567", false), ("12345678", true), ("12345a", true)]
+        {
+            assert_eq!(can_be_hidden(value), fits, "{value}");
+        }
+    }
+
+    #[test]
     fn a_filled_text_is_hidden_wherever_it_stands() {
         let guard = guard(&["Tr0ub4dor&3", "me@example.com"]);
         for (text, shown) in [
@@ -1111,14 +1398,14 @@ mod tests {
 
     #[test]
     fn a_short_one_only_counts_as_it_is_written_and_a_very_short_one_not_at_all() {
-        let short = guard(&["12e4"]);
-        assert_eq!(short.hide("PIN 12e4, at 12 e4 or 12,e4".into()), "PIN [secret], at 12 e4 or 12,e4");
-        assert_eq!(guard(&["a  b c d"]).hide("a  b c d; a b c d".into()), "[secret]; a b c d");
+        let short = guard(&["1234e6"]);
+        assert_eq!(short.hide("PIN 1234e6, at 1234 e6 or 1234,e6".into()), "PIN [secret], at 1234 e6 or 1234,e6");
+        assert_eq!(guard(&["a  b c d e f"]).hide("a  b c d e f; a b c d e f".into()), "[secret]; a b c d e f");
     }
 
     #[test]
     fn what_can_be_guessed_from_one_answer_is_refused() {
-        for value in ["12e", "1 2 e   ", "1\u{200b}2\u{200b}e", "1234", "482915", "4829 153", "٤٨٢٩١٥"] {
+        for value in ["12e", "1234e", "1 2 e 4 5  ", "1\u{200b}2\u{200b}e", "1234", "482915", "4829 153", "٤٨٢٩١٥"] {
             let error = guard(&[]).hide_from_now_on(value).unwrap_err();
             assert!(error.message.contains("too short") && !error.message.contains(value), "{error}");
         }
@@ -1138,7 +1425,7 @@ mod tests {
     /// for every letter would take about 1000 times as long.
     #[test]
     fn the_time_grows_only_as_much_as_the_text() {
-        let guard = guard(&["Tr0ub4dor&3", "another one", "12e4"]);
+        let guard = guard(&["Tr0ub4dor&3", "another one", "1234e6"]);
         for piece in ["%FF", "%C3%A9", "%25FF", "%F0%9F%94", "\\u0026", "\\", "&", "&#", "&amp;", "+", "Lorem ipsum "] {
             let time = |length: usize| {
                 let text = piece.repeat(length / piece.len());

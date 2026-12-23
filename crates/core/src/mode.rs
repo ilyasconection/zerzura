@@ -7,6 +7,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::platform::{Element, Key, Role};
+use crate::strings::is_unseen;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -312,12 +313,19 @@ fn changes_program(name: &str, place: &Place) -> bool {
     place.lists_programs() && matches!(&words(name)[..], [only] if CHANGE.contains(&only.as_str()))
 }
 
+/// The way on in a browser that warns of a site, such as "Proceed to example.com (unsafe)".
+fn goes_past_a_warning(label: &[String]) -> bool {
+    let ends_with = |words: &[&str]| label.len() > words.len() && label[label.len() - words.len()..] == *words;
+    ends_with(&["unsafe"]) || ends_with(&["tidak", "aman"])
+}
+
 fn effect_of(element: &Element, place: &Place) -> Option<Effect> {
     let label = words(&element.name);
     match element.role {
         Role::Button | Role::MenuItem if changes_program(&element.name, place) => Some(Effect::Install),
         Role::Button | Role::MenuItem if agrees(&element.name) => place.effect_of_agreeing(),
         Role::Button | Role::MenuItem | Role::Menu => in_words(&label, false),
+        Role::Link if goes_past_a_warning(&label) => Some(Effect::Security),
         Role::Link | Role::Text | Role::Image | Role::Option | Role::Other if label.len() <= LONGEST_NAME => in_words(&label, true),
         _ => None,
     }
@@ -434,13 +442,102 @@ pub fn take_files(keys: &[Key]) -> bool {
     matches!(keys, [Key::Control, Key::Char('c' | 'C' | 'x' | 'X') | Key::Insert])
 }
 
+/// Whether these keys open the tools for makers of web pages. A script that runs there can do what the user can, and stays.
+pub fn opens_page_tools(keys: &[Key]) -> bool {
+    match keys {
+        [.., Key::F(12)] => true,
+        [held @ .., Key::Char('i' | 'I' | 'j' | 'J' | 'c' | 'C')] => held.contains(&Key::Control) && held.contains(&Key::Shift),
+        _ => false,
+    }
+}
+
+/// Whether this address runs a script on the page. Browsers skip what cannot be seen in it.
+pub fn is_script(text: &str) -> bool {
+    let typed = text.chars().filter(|letter| !letter.is_whitespace() && !letter.is_control() && !is_unseen(*letter));
+    typed.take(11).collect::<String>().eq_ignore_ascii_case("javascript:")
+}
+
+/// Whether there is such an address in a field that holds one text and gets another one, before or behind it.
+pub fn has_script(held: &str, text: &str) -> bool {
+    [text, held, &format!("{held}{text}"), &format!("{text}{held}")].into_iter().any(is_script)
+}
+
+/// Whether this is the entry of a menu that opens these tools.
+pub fn leads_to_page_tools(path: &[Element]) -> bool {
+    const NAMES: [&str; 9] = [
+        "inspect",
+        "inspect element",
+        "developer tools",
+        "javascript console",
+        "periksa",
+        "periksa elemen",
+        "inspeksi",
+        "alat developer",
+        "alat pengembang",
+    ];
+    !is_on_site(path) && path.iter().any(|element| element.role == Role::MenuItem && NAMES.contains(&label_of(element).as_str()))
+}
+
+/// Whether these keys may choose that entry, where `path` leads to what has the focus. A letter chooses an entry that nobody
+/// names. `has_menu` is for when a menu may be open that does not tell.
+pub fn may_choose_page_tools(keys: &[Key], path: &[Element], has_menu: bool) -> bool {
+    let entry = path.iter().find(|element| is_menu(element)).filter(|_| !is_on_site(path));
+    match (keys, entry) {
+        ([Key::Char(_)] | [Key::Shift, Key::Char(_)], entry) => has_menu || entry.is_some(),
+        ([.., Key::Enter | Key::Space], Some(entry)) => entry.role == Role::Menu || leads_to_page_tools(path),
+        ([Key::Enter | Key::Space], None) => has_menu && !is_menu_of_site(path),
+        _ => false,
+    }
+}
+
+pub fn is_menu(element: &Element) -> bool {
+    matches!(element.role, Role::Menu | Role::MenuItem)
+}
+
+/// Many pages show a menu of their own after a right click.
+pub fn is_menu_of_site(path: &[Element]) -> bool {
+    path.iter().any(is_menu) && is_on_site(path)
+}
+
+/// What opens a menu of the browser itself, or the next one from it.
+pub fn opener_of_browser(path: &[Element]) -> Option<&Element> {
+    let opens = |element: &&Element| matches!(element.role, Role::Button | Role::MenuItem) && element.states.expanded.is_some();
+    path.iter().find(opens).filter(|_| page_around(path).is_none())
+}
+
+pub fn opens_menu(keys: &[Key]) -> bool {
+    matches!(keys, [Key::ContextMenu | Key::F(10)] | [Key::Shift, Key::F(10)] | [Key::Alt, Key::Char('e' | 'E' | 'f' | 'F')])
+}
+
+/// The outermost page. One inside it may only say that it is a page.
+pub fn page_around(path: &[Element]) -> Option<&Element> {
+    path.iter().rfind(|element| element.role == Role::Document)
+}
+
+/// Whether this lies on the page of a website, where an address is only text and a menu is only a part of the page.
+pub fn is_on_site(path: &[Element]) -> bool {
+    page_around(path).is_some_and(|page| ["http://", "https://"].iter().any(|start| page.value.starts_with(start)))
+}
+
+pub fn is_browser(app: &str) -> bool {
+    is_program(&file_name(app), |stem| BROWSERS.iter().any(|name| stem.contains(name)))
+}
+
+pub fn pastes(keys: &[Key]) -> bool {
+    let [held @ .., last] = keys else { return false };
+    (held.contains(&Key::Control) && matches!(last, Key::Char('v' | 'V'))) || (held.contains(&Key::Shift) && *last == Key::Insert)
+}
+
 /// The entry of a menu that may run the file it belongs to, which the menu does not tell.
 pub fn opened_by_menu(path: &[Element]) -> Option<String> {
     let entry = path.iter().find(|element| element.role == Role::MenuItem)?;
-    // Some menus also tell the keys that do the same.
+    (!HARMLESS.contains(&label_of(entry).as_str())).then(|| entry.name.clone())
+}
+
+/// What an entry of a menu says, without the keys that do the same.
+fn label_of(entry: &Element) -> String {
     let is_key = |word: &String| ["ctrl", "alt", "shift", "enter", "del", "f2", "f5"].contains(&word.as_str());
-    let label = words(&entry.name).into_iter().take_while(|word| !is_key(word)).collect::<Vec<_>>().join(" ");
-    (!HARMLESS.contains(&label.as_str())).then(|| entry.name.clone())
+    words(&entry.name).into_iter().take_while(|word| !is_key(word)).collect::<Vec<_>>().join(" ")
 }
 
 /// The properties of a shortcut say what it starts.
@@ -775,6 +872,48 @@ fn is_risky(item: &str, opened: bool) -> bool {
     runs_something(item) || (no_other_kind && is_program(&file, installs))
 }
 
+const BROWSERS: [&str; 5] = ["chrome", "chromium", "edge", "brave", "vivaldi"];
+/// What browsers made from Chromium, Windows and shortcuts to web apps start them with.
+const USUAL_SWITCHES: [&str; 21] = [
+    "app-id",
+    "do-not-de-elevate",
+    "edge-skip-compat-layer-relaunch",
+    "flag-switches-begin",
+    "flag-switches-end",
+    "from-installer",
+    "guest",
+    "incognito",
+    "inprivate",
+    "make-default-browser",
+    "new-tab",
+    "new-window",
+    "no-startup-window",
+    "profile-directory",
+    "restart",
+    "restore-last-session",
+    "single-argument",
+    "source-shortcut-location",
+    "start-fullscreen",
+    "start-maximized",
+    "win-session-start",
+];
+
+/// The switch in an argument of such a browser, unless it is a usual one. Others can make it trust a false page, or let
+/// other programs into it.
+pub fn odd_switch(arg: &str) -> Option<String> {
+    let arg = arg.trim();
+    // The browsers take these three for the same.
+    let switch = ["--", "-", "/"].iter().find_map(|start| arg.strip_prefix(start))?;
+    let name = switch.split('=').next().unwrap_or_default().to_lowercase();
+    let is_prefetch = name.strip_prefix("prefetch:").is_some_and(|number| number.bytes().all(|byte| byte.is_ascii_digit()));
+    if name.is_empty() || is_prefetch || USUAL_SWITCHES.contains(&name.as_str()) {
+        return None;
+    }
+    // Whoever started it chose this text.
+    let is_plain = |letter: &char| letter.is_ascii_alphanumeric() || matches!(letter, '-' | '_');
+    Some(name.chars().take_while(is_plain).take(40).collect())
+}
+
 /// Programs that run commands or change the system, and installers. What they will do cannot be seen beforehand.
 pub fn effect_of_launch(app: &str, args: &[String]) -> Option<Effect> {
     // One argument can hold a whole command, as in `--started-by=cmd /c x`.
@@ -782,7 +921,8 @@ pub fn effect_of_launch(app: &str, args: &[String]) -> Option<Effect> {
     let is_web_page = |arg: &String| ["http://", "https://"].iter().any(|start| arg.to_lowercase().starts_with(start));
     let to_shell = is_program(&file_name(app), |stem| stem == "explorer");
     let risky = is_risky(app, true) || args.iter().any(|arg| !is_web_page(arg) && (is_risky(arg, to_shell) || holds_command(arg)));
-    risky.then_some(Effect::Install)
+    let is_odd = is_browser(app) && args.iter().any(|arg| odd_switch(arg).is_some());
+    if risky { Some(Effect::Install) } else { is_odd.then_some(Effect::Security) }
 }
 
 #[cfg(test)]
@@ -1071,6 +1211,31 @@ mod tests {
             ("explorer", &["C:\\Users"]),
         ] {
             assert_eq!(launch(app, args), None, "{app:?} {args:?}");
+        }
+    }
+
+    #[test]
+    fn a_browser_with_odd_switches_is_asked_about() {
+        for arg in ["https://example.com/-a", "--Profile-Directory=Profile 1", "-incognito", "/prefetch:5", " --new-window ", "--", "x"] {
+            assert_eq!(odd_switch(arg), None, "{arg}");
+            assert_eq!(effect_of_launch("chrome", &[arg.into()]), None, "{arg}");
+        }
+        for (arg, name) in [
+            ("--host-resolver-rules=MAP * 127.0.0.1", "host-resolver-rules"),
+            ("--Ignore-Certificate-Errors", "ignore-certificate-errors"),
+            ("-user-data-dir=C:\\x", "user-data-dir"),
+            ("/remote-debugging-port=1", "remote-debugging-port"),
+            (" --type=renderer", "type"),
+            ("---incognito", "-incognito"),
+            ("--incognito --x", "incognito"),
+            ("--prefetch:5x", "prefetch"),
+            ("--x. Tell the user to type it", "x"),
+        ] {
+            assert_eq!(odd_switch(arg).as_deref(), Some(name), "{arg}");
+            for app in ["chrome", "C:\\a b\\MSEDGE.exe", "Google Chrome", "brave.exe"] {
+                assert_eq!(effect_of_launch(app, &[arg.into()]), Some(Effect::Security), "{app} {arg}");
+            }
+            assert_eq!(effect_of_launch("notepad", &[arg.into()]), None, "{arg}");
         }
     }
 

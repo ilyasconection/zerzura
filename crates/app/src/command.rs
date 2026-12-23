@@ -15,6 +15,8 @@ pub const HELP: &str = "Usage:
       --quiet                 Show a window only when something goes wrong or has to be answered
   zerzura uninstall [--quiet] Remove it. The settings and the key stay
   zerzura mode                Choose between Safe and Bypass
+  zerzura secrets <folder>    Keep the passwords in this folder, for your assistant to use without seeing them
+  zerzura secrets --off       Delete them from Zerzura
   zerzura serve --config <file>
   zerzura --version
 
@@ -30,6 +32,10 @@ pub enum Command {
         quiet: bool,
     },
     Mode,
+    /// The folder with the secrets to keep, or none anymore.
+    Secrets {
+        folder: Option<PathBuf>,
+    },
     /// Serves, and starts again when it dies.
     Keep {
         settings: PathBuf,
@@ -57,6 +63,13 @@ pub fn parse(args: &[String]) -> Result<Command> {
     let Some((name, options)) = args.split_first() else {
         return Ok(Command::Install { wishes: Wishes::default(), quiet: false });
     };
+    if name == "secrets" {
+        return match options {
+            [off] if off == "--off" => Ok(Command::Secrets { folder: None }),
+            [folder] if !folder.is_empty() && !folder.starts_with("--") => Ok(Command::Secrets { folder: Some(absolute(folder)?) }),
+            _ => Err(wrong("secrets needs one folder, or --off.")),
+        };
+    }
     let (mut wishes, mut quiet, mut fake, mut settings) = (Wishes::default(), false, false, None);
     let mut options = options.iter();
     while let Some(option) = options.next() {
@@ -125,6 +138,8 @@ mod tests {
         assert_eq!(read("serve --fake --config c").unwrap(), Command::Serve { settings: folder.join("c"), fake: true });
         assert_eq!(read("serve --config c").unwrap(), Command::Serve { settings: folder.join("c"), fake: false });
         assert_eq!(read("keep --config c").unwrap(), Command::Keep { settings: folder.join("c") });
+        assert_eq!(read("secrets keys").unwrap(), Command::Secrets { folder: Some(folder.join("keys")) });
+        assert_eq!(read("secrets --off").unwrap(), Command::Secrets { folder: None });
         assert_eq!((read("--version").unwrap(), read("--help").unwrap()), (Command::Version, Command::Help));
     }
 
@@ -141,6 +156,10 @@ mod tests {
             ("install --port 65536", "not a port"),
             ("uninstall --port 1", "no uninstall --port"),
             ("mode bypass", "no mode bypass"),
+            ("secrets", "needs one folder"),
+            ("secrets a b", "needs one folder"),
+            ("secrets --of", "needs one folder"),
+            ("secrets --off a", "needs one folder"),
             ("serve", "needs --config"),
             ("keep --config c --fake", "no keep --fake"),
             ("--version x", "no --version x"),

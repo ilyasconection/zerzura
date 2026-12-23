@@ -101,6 +101,19 @@ pub fn mode() -> Result<()> {
     Ok(())
 }
 
+pub fn secrets(folder: Option<&Path>) -> Result<()> {
+    let work = Work::new()?;
+    let changed = install::choose_secrets(&work.computer, &work.setup, folder);
+    let changed = Work::end(changed, work.strings.secrets_not_changed)?;
+    if let Some(left) = changed.to.as_ref().filter(|left| !left.is_empty()) {
+        let left: Vec<_> = left.iter().map(|file| file.display().to_string()).collect();
+        Work::tell(work.strings.files_left, &left.join("\n"), true, false);
+    }
+    let now = if folder.is_some() { work.strings.now_secrets } else { work.strings.now_no_secrets };
+    work.tell_change(changed, now, work.strings.secrets_not_changed);
+    Ok(())
+}
+
 /// Only the server that is installed belongs to an installation. Others can be started with settings of their own.
 pub fn keep(settings: &Path) -> Result<()> {
     let setup = setup(VERSION)?;

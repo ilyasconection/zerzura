@@ -343,7 +343,7 @@ impl Tools {
         }
     }
 
-    /// The element and what it lies in, up to its window. Only the element itself comes with its value.
+    /// The element and what it lies in, up to its window. Of the others, only a page has a value, which is its address.
     /// What this element is now. A whole Windows control that was found earlier goes on telling what kind of field it was then,
     /// so that one is asked for again.
     pub fn anew(&self, target: &IUIAutomationElement) -> windows::core::Result<IUIAutomationElement> {
@@ -368,7 +368,11 @@ impl Tools {
                 Err(e) if is_nothing(&e) => break,
                 Err(e) => return Err(problem(e)),
             };
-            path.push(outline(&raw));
+            let mut around = outline(&raw);
+            if around.role == Role::Document && around.native_id == PAGE_ID {
+                around.value = address(&raw).unwrap_or_default();
+            }
+            path.push(around);
         }
         Ok(path)
     }
@@ -395,6 +399,16 @@ impl Tools {
             }
             Ok((false, by_browser))
         }
+    }
+}
+
+/// The address of a page. The property of the same name is something else in Chromium, and there the page chooses it.
+pub fn address(page: &IUIAutomationElement) -> Result<String> {
+    let value = unsafe { page.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) };
+    match value.and_then(|value| unsafe { value.CurrentValue() }) {
+        Ok(address) => Ok(text(&address)),
+        Err(e) if is_nothing(&e) => Ok(String::new()),
+        Err(e) => Err(problem(e)),
     }
 }
 

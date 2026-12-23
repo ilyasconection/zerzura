@@ -47,14 +47,15 @@ mod check {
     use zerzura_core::config::Config;
     use zerzura_core::consent::Seal;
     use zerzura_core::guard::{Deed, Goal, Guard};
-    use zerzura_core::mode::Mode;
+    use zerzura_core::install::{Setup, System};
+    use zerzura_core::mode::{Mode, is_on_site, odd_switch, opener_of_browser, page_around};
     use zerzura_core::platform::*;
     use zerzura_core::presence::{Answer, Presence, Question, State, StopHandler};
     use zerzura_core::session::{Hub, Session};
     use zerzura_core::tools::{self, Part};
     use zerzura_core::{Cancel, Error, ErrorKind, Result, secrets};
     use zerzura_windows::Desktop;
-    use zerzura_windows::install::UserSeal;
+    use zerzura_windows::install::{Computer, UserSeal};
 
     use super::{CODE, USER, WORDS, page, window};
 
@@ -331,6 +332,9 @@ mod check {
         fn launch(&self, _launch: &Launch) -> Result<Option<u32>> {
             Err(failed("NOT REFUSED: it would have been started."))
         }
+        fn started(&self, pid: u32) -> Option<u64> {
+            self.desktop.started(pid)
+        }
     }
 
     impl Recorder for Careful {
@@ -506,6 +510,13 @@ mod check {
         }
     }
 
+    /// As when the owner says yes to both questions.
+    fn keep(folder: &Path, settings: &Path, desktop: &Desktop) -> Result<bool> {
+        let id_of = |path: &Path| desktop.file_id(path);
+        let originals = secrets::find(folder, &id_of)?.keep(settings, &UserSeal)?;
+        Ok(originals.iter().all(|file| file.delete(&id_of) && !file.path.exists()))
+    }
+
     fn own_window(desktop: &Desktop, traces: &Traces, report: &Report) -> Result<()> {
         let (own, kept) = (traces.folder.join("own"), traces.folder.join("kept"));
         let (settings, token, file) = (own.join("config.json"), own.join("token"), kept.join("check.env"));
@@ -513,7 +524,7 @@ mod check {
         fs::write(&settings, json!({ "tokenFile": token, "dataDir": own, "logFile": own.join("actions.jsonl") }).to_string())
             .map_err(failed)?;
         fs::write(&file, format!("username={USER}\npassword='{WORDS}'\ncode={CODE}\n")).map_err(failed)?;
-        secrets::register(&secrets::check_folder(&kept, &own)?, &settings, &own, &UserSeal)?;
+        report.check("the original file is deleted", keep(&kept, &settings, desktop)?, "");
 
         let program = std::env::current_exe().map_err(failed)?;
         let mut shown = traces.start(Command::new(program).arg("--window").arg(&traces.folder))?;
@@ -555,8 +566,8 @@ mod check {
             report.check("showing what was filled in", false, &e.to_string());
         }
 
-        report.refused("the folder is closed", then.call("files_list", json!({ "path": kept }))?, "secret");
-        report.refused("the file does not open", then.call("desktop_launch", json!({ "app": file }))?, "only the user may");
+        let sealed = secrets::file(&settings);
+        report.refused("what is kept does not open", then.call("desktop_launch", json!({ "app": sealed }))?, "only the user may");
         let told = told.lock().map_err(failed)?;
         report.check("no answer holds a value", !has_value(&told), &format!("{} letters read", told.len()));
         for entry in fs::read_dir(&own).map_err(failed)? {
@@ -568,7 +579,7 @@ mod check {
             let name = path.file_name().unwrap_or_default().display().to_string();
             report.check("no file of Zerzura holds a value", !has_value(&text), &name);
             if path == secrets::file(&own.join("config.json")) {
-                report.check("what is remembered is sealed", !text.contains("check"), &name);
+                report.check("what is kept is sealed", !text.contains("check") && !text.contains(USER), &name);
             }
         }
         let _ = shown.kill();
@@ -619,13 +630,13 @@ mod check {
 
     fn damaged(settings: &Path, own: &Path, report: &Report) -> Result<()> {
         let file = secrets::file(&own.join("config.json"));
+        report.check("the seal counts while it is whole", secrets::are_kept(settings, &UserSeal), "");
         let mut sealed = fs::read(&file).map_err(failed)?;
         if let Some(last) = sealed.last_mut() {
             *last ^= 1;
         }
         fs::write(&file, sealed).map_err(failed)?;
-        let told = Mutex::default();
-        report.refused("a damaged seal counts for nothing", Zerzura::new(settings, &told)?.call("secret_list", json!({}))?, "not chosen");
+        report.check("a damaged seal counts for nothing", !secrets::are_kept(settings, &UserSeal), "");
         Ok(())
     }
 
@@ -642,6 +653,32 @@ mod check {
             .iter()
             .filter_map(|(folder, program)| Some(PathBuf::from(std::env::var_os(folder)?).join(program)))
             .find(|path| path.exists())
+    }
+
+    /// Nothing is typed or pressed here either.
+    fn scripts_are_noticed(window: &Window, desktop: &Desktop, report: &Report) -> Result<()> {
+        let started = desktop.started(window.pid);
+        report.check("the browser has a start", started.is_some() && started == desktop.started(window.pid), &format!("{started:?}"));
+        let guard = Guard::new(Arc::new(Desktop::new()));
+        let all = guard.read(Root::Window(window.id), Scope::Interactive)?;
+        let id = all.iter().find(|element| element.name == page::FIELD).ok_or_else(|| failed("There is no field."))?.id;
+        let path = guard.path(id)?;
+        report.check(
+            "the page tells its address on the way up",
+            is_on_site(&path),
+            &format!("{:?}", page_around(&path).map(|page| &page.value)),
+        );
+        guard.check_deed(Some(window.id), Deed::Type("JavaScript: The Good Parts"), Goal::Element(id))?;
+        let told = guard.check_no_scripts(window.id);
+        report.check("a word on a page is no script", told.is_ok(), &format!("{told:?}"));
+        // Without this, nobody would know that a click there opens a menu.
+        let opens = |element: &&Element| guard.path(element.id).is_ok_and(|path| opener_of_browser(&path).is_some());
+        let openers: Vec<_> = all.iter().filter(opens).map(|element| (&element.name, element.states.expanded)).collect();
+        report.check("the browser tells which button opens its menu", !openers.is_empty(), &format!("{openers:?}"));
+        guard.check_deed(Some(window.id), Deed::Press(&[Key::F(12)]), Goal::Focus)?;
+        let told = guard.check_no_scripts(window.id);
+        report.check("the tools of the browser are noticed", told.is_err(), &format!("{told:?}"));
+        Ok(())
     }
 
     /// A page from this computer, in a browser that shares nothing with the one of the user.
@@ -683,7 +720,26 @@ mod check {
         Ok(())
     }
 
+    /// What the browsers of the user were started with, by the names of the switches only. Nothing else is told, and nothing is
+    /// done to them.
+    fn usual_switches(traces: &Traces, report: &Report) -> Result<()> {
+        let computer = Computer::new(&Setup::new(traces.folder.join("none"), "Zerzura check", "0"))?;
+        for process in computer.processes()? {
+            let name = process.program.rsplit('\\').next().unwrap_or_default().to_lowercase();
+            let is_page = process.args.iter().any(|arg| arg.starts_with("--type="));
+            if !["chrome.exe", "msedge.exe", "brave.exe", "vivaldi.exe"].contains(&name.as_str()) || is_page {
+                continue;
+            }
+            let args = process.args.iter().skip(1);
+            let switches = args.clone().filter(|arg| arg.starts_with(['-', '/'])).filter_map(|arg| arg.split('=').next());
+            let odd: Vec<_> = args.clone().filter_map(|arg| odd_switch(arg)).collect();
+            report.line(&format!("     {name} runs with {:?}, and odd ones are {odd:?}", switches.collect::<Vec<_>>()));
+        }
+        Ok(())
+    }
+
     fn own_page(desktop: &Desktop, traces: &Traces, report: &Report) -> Result<()> {
+        usual_switches(traces, report)?;
         let Some(program) = browser() else {
             report.line("SKIP the page: neither Chrome nor Edge is there");
             return Ok(());
@@ -716,21 +772,36 @@ mod check {
             let found = desktop.field(window.id, id)?;
             let is_right = found.hides && matches!(&found.surroundings, Surroundings::Pages { addresses, .. } if *addresses == wanted);
             report.check(&format!("{name}: its page is known"), is_right, &format!("{:?}", found.surroundings));
+            let Surroundings::Pages { addresses, program, started_with } = found.surroundings else { continue };
+            let odd: Vec<_> = started_with.iter().flatten().filter_map(|arg| odd_switch(arg)).collect();
+            let is_told = odd.iter().any(|switch| switch == "user-data-dir") && !odd.iter().any(|switch| switch == "type");
+            report.check(&format!("{name}: how its browser was started is known"), is_told, &format!("{odd:?}"));
+            // As if the page were a safe one.
+            let safe = addresses.iter().map(|_| "https://example.com/".to_owned()).collect();
+            let told = secrets::Place::of(&Surroundings::Pages { addresses: safe, program, started_with });
+            let is_refused = told.as_ref().is_err_and(|e| e.message.contains("This browser was started with --"));
+            report.check(&format!("{name}: a browser started like this gets nothing"), is_refused, &format!("{told:?}"));
             let told = desktop.fill(id, WORDS);
             report.check(&format!("{name}: the browser tells that all of it got there"), told == Ok(Some(true)), &format!("{told:?}"));
             let got = wait_for("It", 2, || Ok(typed.lock().map_err(failed)?.get(name).cloned()));
             report.check(&format!("{name}: the page got it"), got.as_ref().is_ok_and(|got| got == WORDS), &format!("{got:?}"));
         }
+        scripts_are_noticed(&window, desktop, report)?;
         only_the_page(desktop, &window, field(page::FIELD)?, report)?;
         // The page can add an address, but it cannot take away its own.
         let found = desktop.field(window.id, field(page::FAKED)?)?;
         let is_right = matches!(&found.surroundings, Surroundings::Pages { addresses, .. } if addresses.last() == Some(&home));
         report.check("a page cannot pass for another one", is_right, &format!("{:?}", found.surroundings));
 
-        let told = Mutex::default();
         fs::write(traces.folder.join("kept").join("check.env"), format!("password='{WORDS}'\n")).map_err(failed)?;
         let own = traces.folder.join("own");
-        secrets::register(&secrets::check_folder(&traces.folder.join("kept"), &own)?, &own.join("config.json"), &own, &UserSeal)?;
+        let settings = own.join("config.json");
+        // What is kept was damaged before.
+        let told = keep(&traces.folder.join("kept"), &settings, desktop);
+        report.check("what cannot be opened is not replaced", told.is_err(), &format!("{told:?}"));
+        secrets::forget(&settings, &UserSeal)?;
+        keep(&traces.folder.join("kept"), &settings, desktop)?;
+        let told = Mutex::default();
         let then = Zerzura::new(&own.join("config.json"), &told)?;
         report.refused("a page without https gets nothing", then.fill(&window, page::FIELD, "password")?, "https");
         report.check("nobody was asked about it", then.questions().is_empty(), &format!("{:?}", then.questions()));

@@ -79,6 +79,10 @@ impl Ready for Wish {
         let what = [window.app, window.title].into_iter().filter(|part| !part.trim().is_empty()).collect::<Vec<_>>().join(": ");
         Ok(Subject { what, folder: Some(self.folder.clone()), effect: Some(Effect::Record), ..Subject::default() })
     }
+    /// The title changes by itself, as with every new song or mail. The rest is part of the wish, and was looked at again.
+    fn is_same(&self, _before: &Subject, _now: &Subject) -> bool {
+        true
+    }
     fn run(self: Box<Self>, _call: &Call) -> Result<Output> {
         Ok(Output::default())
     }

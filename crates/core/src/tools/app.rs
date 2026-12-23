@@ -7,9 +7,10 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use serde_json::json;
 
+use super::act::effect_of_filling_in;
 use super::{Call, Group, Output, Subject, Task, Tool, files, invalid, look};
 use crate::files::{found_needs_a_yes, leads_to_zerzura, needs_a_yes};
-use crate::mode::{Effect, effect_of_launch, is_zerzura};
+use crate::mode::{Effect, Mode, effect_of_launch, is_zerzura};
 use crate::platform::{Launch, Window, WindowChange, WindowId};
 use crate::program::paths_in;
 use crate::{Error, ErrorKind, Result};
@@ -252,6 +253,10 @@ impl Task for Clipboard {
                 Ok(Output::text(call.platform().clipboard_text()?.unwrap_or_else(|| "The clipboard holds no text.".into())))
             }
             (What::Set, Some(text)) => {
+                // A menu can paste it too, and nobody sees that. What needs a yes is asked about once it is pasted or confirmed.
+                if call.hub.config.mode == Mode::Safe {
+                    effect_of_filling_in(call, None, &text)?;
+                }
                 call.check()?;
                 call.platform().set_clipboard_text(&text)?;
                 call.clipboard_written();

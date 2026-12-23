@@ -43,6 +43,7 @@ use zerzura_core::config::Config;
 use zerzura_core::consent::Seal;
 use zerzura_core::install::{self, Entry, Finished, PROGRAM, Pick, Process, Reply, Restarts, Setup, System, TIME_TO_PICK};
 use zerzura_core::log::Log;
+use zerzura_core::platform::FileId;
 use zerzura_core::update::{Installer, Updates, fetch};
 use zerzura_core::{Error, ErrorKind, Result, server};
 
@@ -96,7 +97,12 @@ impl Seal for UserSeal {
             Some(number) => {
                 let bytes: Vec<u8> = number.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
                 unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, OWN_KEY, &value, REG_SZ.0, Some(bytes.as_ptr().cast()), bytes.len() as u32) }
-                    .ok()
+                    .ok()?;
+                // Windows writes it to the disk later on, and without it nothing that was sealed can be opened after a power cut.
+                let mut key = HKEY::default();
+                unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, OWN_KEY, None, KEY_QUERY_VALUE, &mut key) }.ok()?;
+                let key = unsafe { Owned::new(key) };
+                unsafe { RegFlushKey(*key) }.ok()
             }
             None => unless_missing(unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, OWN_KEY, &value) }.ok()).map(drop),
         };
@@ -397,6 +403,9 @@ impl System for Computer {
     fn exists(&self, path: &Path) -> bool {
         path.symlink_metadata().is_ok()
     }
+    fn file_id(&self, path: &Path) -> io::Result<FileId> {
+        crate::files::file_id(path)
+    }
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
         step_aside(from)?;
         step_aside(to)?;
@@ -615,7 +624,7 @@ fn look_at(pid: u32) -> Option<Process> {
     Some(Process { pid, program, args: command_line(pid).map(|line| split(&line)).unwrap_or_default() })
 }
 
-fn split(line: &str) -> Vec<String> {
+pub(crate) fn split(line: &str) -> Vec<String> {
     // Windows would take an empty line for this program.
     if line.trim().is_empty() {
         return Vec::new();

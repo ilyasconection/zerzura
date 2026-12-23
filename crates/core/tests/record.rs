@@ -695,21 +695,11 @@ fn in_safe_mode_the_user_is_asked_what_may_be_recorded() {
         "{asked}"
     );
 
-    // Another window may be behind the same number by now.
     studio.change(|d| d.nothing_to_record = false);
-    thread::scope(|scope| {
-        let start = scope.spawn(|| studio.refused(json!({ "window_id": 1 })));
-        wait_for("the question", || studio.setup.user.questions().len() == 2);
-        studio.change(|d| d.windows[0].title = "Bank".into());
-        studio.setup.user.answer(Answer::Choice { choice: "Allow".into(), text: None });
-        assert!(start.join().unwrap().contains("changed while the user was answering"));
-    });
-
-    studio.change(|d| d.windows[0].title = "Letter".into());
     // By the time of the answer, the user can no longer stop it.
     thread::scope(|scope| {
         let start = scope.spawn(|| studio.refused(json!({ "window_id": 1 })));
-        wait_for("the question", || studio.setup.user.questions().len() == 3);
+        wait_for("the question", || studio.setup.user.questions().len() == 2);
         studio.setup.user.set_broken(true);
         studio.setup.user.answer(Answer::Choice { choice: "Allow".into(), text: None });
         assert!(start.join().unwrap().contains("stop button"));
@@ -720,12 +710,27 @@ fn in_safe_mode_the_user_is_asked_what_may_be_recorded() {
     studio.setup.user.answer(Answer::Choice { choice: "Allow".into(), text: None });
     studio.start(json!({}));
     studio.stop();
-    assert_eq!(studio.setup.user.questions().len(), 4);
+    assert_eq!(studio.setup.user.questions().len(), 3);
 
     let studio = Studio::bypass();
     studio.start(json!({}));
     studio.stop();
     assert!(studio.setup.user.questions().is_empty());
+}
+
+#[test]
+fn a_title_that_changes_by_itself_does_not_undo_the_yes() {
+    let studio = Studio::new(Setup::safe());
+    studio.change(|d| d.nothing_to_record = false);
+    thread::scope(|scope| {
+        let start = scope.spawn(|| studio.start(json!({})));
+        wait_for("the question", || studio.setup.user.questions().len() == 1);
+        studio.change(|d| d.windows[0].title = "(1) Letter".into());
+        studio.setup.user.answer(Answer::Choice { choice: "Allow".into(), text: None });
+        start.join().unwrap();
+    });
+    studio.stop();
+    assert_eq!(studio.names().iter().filter(|name| name.ends_with(".mp4")).count(), 1);
 }
 
 #[test]

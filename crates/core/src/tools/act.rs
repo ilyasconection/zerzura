@@ -133,11 +133,6 @@ fn subject(window: Option<WindowId>, path: Option<&[Element]>, found: Option<Fou
     Subject { what, window, effect, unread: path.is_none(), folder: None }
 }
 
-fn about(call: &Call, reference: &str) -> Result<Subject> {
-    let (window, path) = as_it_is(call, reference)?;
-    Ok(subject(Some(window), path.as_deref(), None))
-}
-
 fn window_at(call: &Call, at: Point) -> Result<Option<WindowId>> {
     Ok(call.platform().window_at(at)?.filter(|window| !call.platform().is_own(*window)))
 }
@@ -169,24 +164,48 @@ fn effect_of_opening(call: &Call, name: String, place: &Place) -> Result<Option<
 /// chosen, or of a browser. A message that only mentions one is no path.
 fn effect_of_path(call: &Call, text: &str) -> Result<Option<Found>> {
     let text = text.trim().trim_start_matches('"');
+    let on_disk = matches!(text.as_bytes(), [letter, b':', b'\\' | b'/', ..] if letter.is_ascii_alphabetic());
+    let whole = (on_disk || text.starts_with(['%', '\\', '/'])).then_some(text);
     // Browsers also know `view-source:file:`.
     let first = text.split_whitespace().next().unwrap_or_default();
-    let address = first.as_bytes().windows(5).position(|part| part.eq_ignore_ascii_case(b"file:"));
-    let (text, is_file) = (&text[address.unwrap_or_default()..], address.is_some());
-    let on_disk = matches!(text.as_bytes(), [letter, b':', b'\\' | b'/', ..] if letter.is_ascii_alphabetic());
-    if text.contains('\n') || !(is_file || on_disk || text.starts_with(['%', '\\', '/'])) {
+    // A word such as `Profile:` has it too, so what stands around it counts.
+    let is_address = |at: &usize| {
+        let (before, rest) = first.as_bytes().split_at(*at);
+        let follows = rest[5..].iter().any(|sign| matches!(sign, b'/' | b'\\' | b'%' | b':' | b'|'));
+        rest[..5].eq_ignore_ascii_case(b"file:") && follows && before.last().is_none_or(|sign| *sign == b':')
+    };
+    let address = (0..first.len().saturating_sub(4)).find(is_address);
+    let ways: Vec<&str> = whole.into_iter().chain(address.map(|start| &text[start..])).collect();
+    if text.contains('\n') || ways.is_empty() {
         return Ok(None);
     }
-    match files::named(text, &super::files::open(call)?, &closed(call).iter().map(PathBuf::as_path).collect::<Vec<_>>()) {
-        Opened::Harmless => Ok(None),
-        Opened::Unknown => Ok(Some(Found { effect: Effect::Security, name: text.to_owned() })),
-        Opened::Zerzura => Err(only_for_the_user()),
+    let (disk, closed) = (super::files::open(call)?, closed(call));
+    let own: Vec<&Path> = closed.iter().map(PathBuf::as_path).collect();
+    let all: Vec<Opened> = ways.into_iter().map(|way| files::named(way, &disk, &own)).collect();
+    if all.contains(&Opened::Zerzura) {
+        return Err(only_for_the_user());
     }
+    Ok(all.contains(&Opened::Unknown).then(|| Found { effect: Effect::Security, name: text.to_owned() }))
 }
 
-/// A path to Zerzura is not even filled in, because every app has its own way to confirm it.
-fn check_filled_in(call: &Call, text: &str) -> Result<()> {
-    effect_of_path(call, text).map(drop)
+/// What it does to fill in this text. Every app has its own way to confirm a path, so it is judged before that. It can
+/// come in parts, so what the field holds already counts too.
+pub(super) fn effect_of_filling_in(call: &Call, field: Option<&Element>, text: &str) -> Result<Option<Found>> {
+    let before = field.filter(|field| mode::takes_text(field)).map_or("", |field| &field.value);
+    let alone = effect_of_path(call, text)?;
+    let whole = if before.is_empty() { None } else { effect_of_path(call, &format!("{before}{text}"))? };
+    Ok(whole.or(alone))
+}
+
+/// A script in the address field of a browser runs on the page and can do there what the user can. It can be put together
+/// from what `field` holds and this text.
+fn effect_of_script(call: &Call, window: WindowId, goal: Goal, field: Option<&Element>, text: &str) -> Result<Option<Found>> {
+    let held = field.filter(|field| mode::takes_text(field)).map_or("", |field| &field.value);
+    let in_browser = || Ok(call.details(window)?.is_none_or(|window| mode::is_browser(&window.app)));
+    if !mode::has_script(held, text) || !in_browser()? || call.hub.platform.is_on_site(goal) {
+        return Ok(None);
+    }
+    Ok(Some(Found { effect: Effect::Security, name: format!("{held}{text}") }))
 }
 
 /// Zerzura's own files, and the folders whose programs run when the user signs in.
@@ -348,6 +367,9 @@ fn effect_of_left(
     if let Some(found) = mode::effect_of_click(path, &place) {
         return Ok(Some(Some(found)));
     }
+    if mode::leads_to_page_tools(path) && origin.as_ref().is_none_or(|window| mode::is_browser(&window.app)) {
+        return Ok(Some(Some(Found { effect: Effect::Security, name: String::new() })));
+    }
     let is_double = is_double || is_second(call, path, aim);
     Ok(match (effect_on_files(call, origin.as_ref(), path, &place, is_double)?, aim) {
         (Some(None), Some(at)) => Some(effect_of_drawn(call, window, path, at, &place)?),
@@ -481,6 +503,9 @@ impl Task for Click {
                 call.hand().click_at(window, at, button, count)?;
             }
         }
+        if count == 1 {
+            call.hub.platform.clicked();
+        }
         if button == MouseButton::Left {
             remember_click(call);
         }
@@ -510,6 +535,7 @@ pub(super) fn focus(call: &Call, window: WindowId, element: &Element) -> Result<
 fn click_for_focus(call: &Call, window: WindowId, element: &Element) -> Result<()> {
     call.hub.platform.check_deed(Some(window), Deed::Click(MouseButton::Left), Goal::Element(element.id))?;
     call.hand().click(window, element, MouseButton::Left, 1)?;
+    call.hub.platform.clicked();
     remember_click(call);
     if has_focus(call, element)? {
         return Ok(());
@@ -537,7 +563,6 @@ impl Task for Type {
         Ok(())
     }
     fn subject(&self, call: &Call) -> Result<Subject> {
-        check_filled_in(call, &self.text)?;
         let (window, target) = match &self.ref_id {
             Some(reference) => {
                 let (window, path) = as_it_is(call, reference)?;
@@ -548,15 +573,23 @@ impl Task for Type {
         // In a dialog a letter presses a button. A single one is hardly ever text.
         let known = target.as_ref().and_then(|path| path.first());
         let on_files = window.map(|window| call.details(window)).transpose()?.is_some_and(|details| place(details.as_ref()).shows_files());
+        let in_menu = || {
+            let window = window.and_then(|window| call.details(window).ok().flatten());
+            window.is_some_and(|window| call.hub.platform.has_menu(window.pid))
+        };
         let as_keys = known.is_some_and(mode::takes_letters_as_keys)
+            || in_menu()
             || (on_files && target.is_some() && !known.is_some_and(mode::takes_text))
             || (self.text.chars().count() == 1 && target.is_some() && !known.is_some_and(mode::takes_text));
-        let mut found = None;
+        let goal = self.ref_id.as_ref().map(|reference| call.session.element(reference)).transpose()?;
+        let goal = goal.map_or(Goal::Focus, |(_, element)| Goal::Element(element.id));
+        let script = window.map(|window| effect_of_script(call, window, goal, known, &self.text)).transpose()?.flatten();
+        let mut found = effect_of_filling_in(call, known, &self.text)?.or(script);
         if as_keys && let Some(window) = window {
             let keys = self.text.chars().map(|letter| if letter == ' ' { Key::Space } else { Key::Char(letter) });
             match effect_of_each(call, window, keys.map(|key| vec![key]), known)? {
-                Some(effect) => found = effect,
-                None => return Ok(Subject { unread: true, ..subject(Some(window), target.as_deref(), None) }),
+                Some(effect) => found = effect.or(found),
+                None => return Ok(Subject { unread: true, ..subject(Some(window), target.as_deref(), found) }),
             }
         }
         Ok(subject(window, target.as_deref(), found))
@@ -590,8 +623,11 @@ struct SetValue {
 
 impl Task for SetValue {
     fn subject(&self, call: &Call) -> Result<Subject> {
-        check_filled_in(call, &self.value)?;
-        about(call, &self.ref_id)
+        let found = effect_of_filling_in(call, None, &self.value)?;
+        let (window, path) = as_it_is(call, &self.ref_id)?;
+        let goal = Goal::Element(call.session.element(&self.ref_id)?.1.id);
+        let found = found.or(effect_of_script(call, window, goal, None, &self.value)?);
+        Ok(subject(Some(window), path.as_deref(), found))
     }
     fn run(self, call: &Call) -> Result<Output> {
         let (window, element) = call.session.element(&self.ref_id)?;
@@ -629,6 +665,15 @@ fn effect_of_each(
         if let Some(found) = mode::effect_of_keys(&keys, focused, &place) {
             return Ok(Some(Some(found)));
         }
+        let chooses_them = || {
+            let browser = details.as_ref().filter(|window| mode::is_browser(&window.app));
+            browser.is_some_and(|browser| {
+                mode::opens_page_tools(&keys) || call.hub.platform.may_choose_page_tools(browser.pid, &keys, focused)
+            })
+        };
+        if chooses_them() {
+            return Ok(Some(Some(Found { effect: Effect::Security, name: "Developer Tools".into() })));
+        }
         let (opened, may_choose) = (mode::opened_by_keys(&keys, focused, &place), mode::may_choose(&keys, focused));
         let own = || own_folder(call, focused.map(std::slice::from_ref).unwrap_or_default());
         if place.shows_files() {
@@ -641,7 +686,7 @@ fn effect_of_each(
         }
         if let ([.., Key::Enter], Some(focused)) = (&keys[..], focused.filter(|_| !place.shows_files())) {
             let found = if writes {
-                effect_of_path(call, &focused.value)?
+                effect_of_path(call, &focused.value)?.or(effect_of_script(call, window, Goal::Focus, Some(focused), "")?)
             } else {
                 mode::program_in(std::slice::from_ref(focused)).map(|name| Found { effect: Effect::Install, name })
             };
@@ -723,9 +768,14 @@ impl Task for Press {
         let focused = focus.as_ref().and_then(Option::as_ref);
         let (mut found, mut unread) = (None, focus.is_none() && mode::depends_on_focus(&keys));
         if let Some(window) = window {
+            let pasted = if mode::pastes(&keys) { call.platform().clipboard_text()? } else { None };
             match effect_of_each(call, window, [keys], focused)? {
                 Some(effect) => found = effect,
                 None => unread = true,
+            }
+            if let (None, Some(text)) = (&found, pasted) {
+                found = effect_of_filling_in(call, focused, &text)?;
+                found = found.or(effect_of_script(call, window, Goal::Focus, focused, &text)?);
             }
         }
         let name = found.as_ref().map(|found| &found.name).or(focused.map(|focused| &focused.name)).filter(|name| !name.is_empty());
@@ -741,10 +791,8 @@ impl Task for Press {
         let holds = |key: Key| combo.0.iter().rev().skip(1).any(|held| *held == key);
         let last = combo.0.last().copied();
         let copies = holds(Key::Control) && matches!(last, Some(Key::Char('c' | 'C' | 'x' | 'X') | Key::Insert));
-        let pastes =
-            (holds(Key::Control) && matches!(last, Some(Key::Char('v' | 'V')))) || (holds(Key::Shift) && last == Some(Key::Insert));
         call.hub.platform.check_deed(window, Deed::Press(&combo.0), Goal::Focus)?;
-        if pastes {
+        if mode::pastes(&combo.0) {
             call.clipboard_is_mine()?;
             call.hub.platform.check_paste()?;
         }
@@ -895,9 +943,7 @@ impl Task for Drag {
         // Last the start, so its window is the one in front.
         let to = reach(call, self.to.aim()?)?;
         let from = reach(call, self.from.aim()?)?;
-        for end in [from, to] {
-            call.hub.platform.check_deed(call.platform().window_at(end)?, Deed::Drag, Goal::Place(end))?;
-        }
+        call.hub.platform.check_drag(from, to)?;
         call.hand().drag(from, to, MouseButton::Left)?;
         remember_click(call);
         Ok(Output::text("Dragged."))
@@ -940,7 +986,7 @@ impl Task for Act {
             Action::Select => ElementAction::Select,
             Action::ScrollIntoView => ElementAction::ScrollIntoView,
         };
-        call.hub.platform.check_deed(Some(window), Deed::Click(MouseButton::Left), Goal::Element(element.id))?;
+        call.hub.platform.check_deed(Some(window), Deed::Act, Goal::Element(element.id))?;
         call.reveal(window, &element)?;
         call.check()?;
         call.platform().act(element.id, &action)?;

@@ -56,11 +56,17 @@ pub struct Strings {
     never_used: &'static str,
     used_elsewhere: &'static str,
     unknown_page: &'static str,
-    pub use_secrets: &'static str,
+    pub keep_secrets: &'static str,
     about_secrets: &'static str,
+    pub delete_files: &'static str,
+    about_files: &'static str,
+    about_comments: &'static str,
+    pub leave_files: &'static str,
+    pub delete_them: &'static str,
     pub stop_secrets: &'static str,
-    about_stop_secrets: &'static str,
+    pub about_stop_secrets: &'static str,
     pub now_secrets: &'static str,
+    pub files_left: &'static str,
     pub now_no_secrets: &'static str,
     pub secrets_not_changed: &'static str,
     pub saved_but_off: &'static str,
@@ -145,14 +151,22 @@ Language & region.",
     never_used: "It was never used before.",
     used_elsewhere: "Caution! So far it was only used at:",
     unknown_page: "Caution! This app shows pages, and Zerzura cannot tell whose page this is.",
-    use_secrets: "Use the secrets in this folder?",
-    about_secrets: "Your assistant can then have them filled in without seeing them. At a new website or app, Zerzura asks you first. \
-From now on, your assistant cannot open this folder.\n\nIn Bypass this is not enough to keep the secrets from your assistant: a program \
-it starts can read this folder, and can press the buttons of a question like this one.",
-    stop_secrets: "Stop using the secrets in this folder?",
-    about_stop_secrets: "Your assistant can then open this folder like any other. Zerzura also forgets where you allowed a secret.",
-    now_secrets: "Zerzura uses these secrets now. Your assistant calls each one by the name of its file.",
-    now_no_secrets: "Zerzura uses no secrets anymore.",
+    keep_secrets: "Keep these secrets in Zerzura?",
+    about_secrets: "Your assistant can then have them filled in without seeing them. At a new website or app, Zerzura asks you first.\n\nIn \
+Bypass this is not enough to keep them from your assistant: a program it starts can open what Zerzura keeps, and can press the buttons of a \
+question.",
+    delete_files: "Delete the original files now?",
+    about_files: "Zerzura has its own copy now. As long as these files are there, your assistant can open them.\n\nZerzura never shows you \
+its copy, and removing Zerzura deletes it. So keep your passwords somewhere else too, such as in a password manager. Deleted files do not go to \
+the Recycle Bin.",
+    about_comments: "Caution! What stands behind a # in them is not in that copy.",
+    leave_files: "Leave them",
+    delete_them: "Delete them",
+    stop_secrets: "Delete all secrets from Zerzura?",
+    about_stop_secrets: "Zerzura deletes its copy of them, and forgets where you allowed them. Other copies stay as they are.",
+    now_secrets: "Zerzura keeps these secrets now. Your assistant calls each one by the name of its file.",
+    files_left: "These files could not be deleted, or were changed meanwhile. Delete them yourself:",
+    now_no_secrets: "Zerzura keeps no secrets anymore.",
     secrets_not_changed: "The secrets could not be changed.",
     saved_but_off: "Your choice is saved, but Zerzura does not answer yet. If that stays so, sign out of Windows and in again.",
     older: "Install an older version?",
@@ -221,14 +235,22 @@ Bahasa & wilayah.",
     never_used: "Isian ini belum pernah dipakai.",
     used_elsewhere: "Caution! Selama ini isian ini hanya dipakai di:",
     unknown_page: "Caution! Aplikasi ini menampilkan halaman, dan Zerzura tidak bisa memastikan halaman ini milik siapa.",
-    use_secrets: "Pakai rahasia di folder ini?",
-    about_secrets: "Asisten bisa meminta rahasia itu diisikan tanpa melihat isinya. Di situs atau aplikasi baru, Zerzura bertanya dulu \
-kepada Anda. Mulai sekarang asisten tidak bisa membuka folder ini.\n\nDi mode Bypass ini belum cukup untuk menjauhkan rahasia itu dari \
-asisten: program yang dijalankannya bisa membaca folder ini, dan bisa menekan tombol di kotak pertanyaan seperti ini.",
-    stop_secrets: "Berhenti memakai rahasia di folder ini?",
-    about_stop_secrets: "Asisten lalu bisa membuka folder ini seperti folder lain. Zerzura juga melupakan tempat yang pernah Anda izinkan.",
-    now_secrets: "Sekarang Zerzura memakai rahasia ini. Asisten menyebut masing-masing dengan nama berkasnya.",
-    now_no_secrets: "Zerzura tidak lagi memakai rahasia.",
+    keep_secrets: "Simpan rahasia ini di Zerzura?",
+    about_secrets: "Asisten lalu bisa meminta rahasia itu diisikan tanpa melihat isinya. Di situs atau aplikasi baru, Zerzura bertanya dulu \
+kepada Anda.\n\nDi mode Bypass ini belum cukup untuk menjauhkan rahasia itu dari asisten: program yang dijalankannya bisa membuka simpanan \
+Zerzura, dan bisa menekan tombol di kotak pertanyaan.",
+    delete_files: "Hapus berkas aslinya sekarang?",
+    about_files: "Zerzura sudah punya salinannya sendiri. Selama berkas ini masih ada, asisten bisa membukanya.\n\nZerzura tidak pernah \
+memperlihatkan salinannya, dan salinan itu ikut terhapus bila Zerzura dihapus. Jadi simpan juga kata sandi Anda di tempat lain, misalnya di \
+pengelola kata sandi. Berkas yang dihapus tidak masuk ke Recycle Bin.",
+    about_comments: "Perhatian! Catatan di belakang tanda # di dalamnya tidak ikut tersalin.",
+    leave_files: "Biarkan",
+    delete_them: "Hapus",
+    stop_secrets: "Hapus semua rahasia dari Zerzura?",
+    about_stop_secrets: "Zerzura menghapus salinannya dan melupakan tempat yang pernah Anda izinkan. Salinan lain tetap ada.",
+    now_secrets: "Sekarang Zerzura menyimpan rahasia ini. Asisten menyebut masing-masing dengan nama berkasnya.",
+    files_left: "Berkas ini gagal dihapus, atau sempat berubah. Hapus sendiri:",
+    now_no_secrets: "Zerzura tidak lagi menyimpan rahasia.",
     secrets_not_changed: "Rahasia gagal diganti.",
     saved_but_off: "Pilihan Anda tersimpan, tetapi Zerzura belum menjawab. Bila tetap begitu, keluar dari Windows lalu masuk lagi.",
     older: "Pasang versi yang lebih lama?",
@@ -277,8 +299,8 @@ impl Strings {
     pub fn may_fill(&self, secret: &str, field: &str, place: &Place, elsewhere: Option<&[Place]>) -> String {
         let quote = |name: &str| format!("\"{}\"", middle_out(name, LONGEST_PLACE).0);
         let fill_in = match Kind::of(field) {
-            Kind::Name => self.fill_in_name,
-            Kind::Secret => self.fill_in_secret,
+            Some(Kind::Name) => self.fill_in_name,
+            _ => self.fill_in_secret,
         };
         let mut text = format!("{} {fill_in}\n\n{} {} {}", self.wants_to, quote(field), self.of, quote(secret));
         text += &self.at_place(place);
@@ -307,15 +329,29 @@ impl Strings {
         }
     }
 
-    /// What the owner should know before they start or stop using the secrets in this folder.
-    pub fn about_secrets(&self, folder: &str, start: bool) -> String {
-        format!("\"{}\"\n\n{}", plain(folder), if start { self.about_secrets } else { self.about_stop_secrets })
+    /// What the owner should know before Zerzura keeps these secrets from a folder.
+    pub fn about_secrets(&self, folder: &str, names: &[String]) -> String {
+        format!("\"{}\"\n{}\n\n{}", plain(folder), self.some_of(names), self.about_secrets)
+    }
+
+    /// What the owner should know before the files with these names are deleted.
+    pub fn about_files(&self, names: &[String], have_comments: bool) -> String {
+        let comments = if have_comments { format!("\n\n{}", self.about_comments) } else { String::new() };
+        format!("{}\n\n{}{comments}", self.some_of(names), self.about_files)
+    }
+
+    /// One line for each, as far as they fit into a window.
+    fn some_of(&self, names: &[String]) -> String {
+        let mut lines: Vec<_> = names.iter().take(MOST_NAMES).map(|name| middle_out(name, LONGEST_PLACE).0).collect();
+        lines.extend(names.len().checked_sub(MOST_NAMES).filter(|more| *more > 0).map(|more| format!("… (+{more})")));
+        lines.join("\n")
     }
 }
 
 const LONGEST_WHAT: usize = 300;
 const LONGEST_PLACE: usize = 80;
 const MOST_PLACES: usize = 3;
+const MOST_NAMES: usize = 12;
 
 /// The end of a host tells whose it is, and what comes before can be made up by anybody. Hosts have no other letters
 /// than those of one byte.

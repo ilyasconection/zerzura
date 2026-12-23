@@ -82,6 +82,10 @@ pub struct Desktop {
     pub no_filling: bool,
     /// These go on calling themselves password fields when they are asked again. Only reading the window tells.
     pub always_passwords: Vec<ElementId>,
+    /// What the browser was started with, when that can be told.
+    pub started_with: Option<Vec<String>>,
+    /// Programs that run without a window that is listed.
+    pub hidden: Vec<u32>,
     /// The app does not say what got into a field.
     pub no_filled: bool,
     /// How many characters fit into a field.
@@ -112,6 +116,21 @@ pub struct Desktop {
     pub recording_fails: Option<Error>,
     /// A recording panics once when it gets to this: `open`, `picture` or `finish`.
     pub recording_breaks: Option<&'static str>,
+}
+
+#[cfg(unix)]
+pub fn file_id(path: &Path) -> io::Result<FileId> {
+    use std::os::unix::fs::MetadataExt;
+    let about = fs::metadata(path)?;
+    Ok(FileId { disk: about.dev(), number: about.ino().into() })
+}
+
+#[cfg(not(unix))]
+pub fn file_id(path: &Path) -> io::Result<FileId> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    fs::canonicalize(path)?.hash(&mut hasher);
+    Ok(FileId { disk: 0, number: hasher.finish().into() })
 }
 
 #[derive(Default)]
@@ -225,7 +244,14 @@ fn path(d: &Desktop, place: usize) -> Vec<Element> {
         e.id = ElementId(0);
         e
     };
-    [told(inner)].into_iter().chain(around).map(nameless).collect()
+    // As on a real computer, of all that is around it only a page tells its value, which is its address.
+    let outline = |mut e: Element| {
+        if e.role != Role::Document {
+            e.value.clear();
+        }
+        e
+    };
+    [told(inner)].into_iter().chain(around.into_iter().map(outline)).map(nameless).collect()
 }
 
 fn locate(d: &mut Desktop, element: ElementId) -> Result<Rect> {
@@ -410,7 +436,9 @@ impl Fields for Fake {
             let program = PathBuf::from(format!("C:\\Apps\\{app}"));
             let surroundings = match pages.is_empty() {
                 true => Surroundings::Program(program),
-                false if app == "browser.exe" => Surroundings::Pages { addresses: pages, program },
+                false if ["browser.exe", "chrome.exe"].contains(&app.as_str()) => {
+                    Surroundings::Pages { addresses: pages, program, started_with: d.started_with.clone() }
+                }
                 false => Surroundings::Viewer(program),
             };
             Ok(Field { hides: field.states.password, element: field, surroundings })
@@ -479,6 +507,9 @@ impl Apps for Fake {
         self.record(Event::Launch(launch.clone()))?;
         Ok(Some(1))
     }
+    fn started(&self, pid: u32) -> Option<u64> {
+        self.change(|d| (d.windows.iter().any(|window| window.pid == pid) || d.hidden.contains(&pid)).then_some(7))
+    }
 }
 
 /// Reads what a test wrote where the last picture was taken. Every letter is equally wide.
@@ -522,19 +553,9 @@ impl Files for Fake {
     fn startup_folders(&self) -> io::Result<Vec<PathBuf>> {
         Ok(self.change(|d| d.startup_folders.clone()))
     }
-    #[cfg(unix)]
     fn file_id(&self, path: &Path) -> io::Result<FileId> {
-        use std::os::unix::fs::MetadataExt;
         self.change(|d| d.numbered.push(path.to_owned()));
-        let about = fs::metadata(path)?;
-        Ok(FileId { disk: about.dev(), number: about.ino().into() })
-    }
-    #[cfg(not(unix))]
-    fn file_id(&self, path: &Path) -> io::Result<FileId> {
-        use std::hash::{DefaultHasher, Hash, Hasher};
-        let mut hasher = DefaultHasher::new();
-        fs::canonicalize(path)?.hash(&mut hasher);
-        Ok(FileId { disk: 0, number: hasher.finish().into() })
+        file_id(path)
     }
     fn free_space(&self, _folder: &Path) -> io::Result<u64> {
         self.change(|d| d.free_space).ok_or_else(|| io::ErrorKind::Unsupported.into())

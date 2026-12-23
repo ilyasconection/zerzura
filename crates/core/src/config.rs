@@ -27,7 +27,6 @@ struct File {
     button_seconds: f64,
     idle_minutes: f64,
     show_in_remote: String,
-    secrets: PathBuf,
     source: PathBuf,
 }
 
@@ -43,7 +42,6 @@ impl Default for File {
             button_seconds: 90.0,
             idle_minutes: 30.0,
             show_in_remote: String::new(),
-            secrets: PathBuf::new(),
             source: PathBuf::new(),
         }
     }
@@ -89,8 +87,6 @@ pub struct Config {
     pub silence: Duration,
     /// Whether the stop button also shows in what other programs take pictures of: `auto`, `always` or `never`.
     pub show_in_remote: String,
-    /// The folder with the secrets. [`crate::secrets`] says whether the owner really chose it.
-    pub secrets: Option<PathBuf>,
     /// Safe, until [`crate::consent`] says that the owner agreed to more.
     pub mode: Mode,
 }
@@ -129,7 +125,7 @@ impl Config {
             time.ok_or_else(|| wrong(&format!("{name} must be 0 or more, and a week at most.")))
         };
         let given = |path: PathBuf| (!path.as_os_str().is_empty()).then_some(path);
-        let (log_file, data_dir, chosen) = (given(found.log_file), given(found.data_dir), given(found.secrets));
+        let (log_file, data_dir) = (given(found.log_file), given(found.data_dir));
         let data_dir = data_dir.or_else(|| file.parent().map(Path::to_path_buf)).unwrap_or_default();
         let own_files = [data_dir.clone(), file.to_owned(), consent::file(file), secrets::file(file), found.token_file.clone()];
         // Whoever can write there decides what the next version is.
@@ -141,12 +137,7 @@ impl Config {
             port: found.port,
             language: found.language,
             token: Token::new(&read(&found.token_file)?)?,
-            own_files: own_files
-                .into_iter()
-                .chain(logs)
-                .chain(chosen.clone())
-                .chain(std::env::current_exe().ok().map(with_what_lies_around))
-                .collect(),
+            own_files: own_files.into_iter().chain(logs).chain(std::env::current_exe().ok().map(with_what_lies_around)).collect(),
             source,
             log_file,
             data_dir,
@@ -154,7 +145,6 @@ impl Config {
             idle: time("idleMinutes", found.idle_minutes * 60.0)?,
             silence: LONGEST_SILENCE,
             show_in_remote: found.show_in_remote,
-            secrets: chosen,
             mode: Mode::Safe,
         })
     }

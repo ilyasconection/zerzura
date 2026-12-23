@@ -4,13 +4,14 @@
 //! Three things stand in its way, and none of them relies on the others. So each one is tried here as though the one
 //! before had failed.
 //!
-//! The folder with the secrets is chosen the same way.
+//! Secrets are given to Zerzura the same way.
 #![cfg(unix)]
 
 mod common;
 
 use std::any::Any;
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::fs;
 use std::io;
 use std::net::TcpListener;
@@ -23,12 +24,12 @@ use std::time::{Duration, Instant};
 use common::{Setup, TOKEN};
 use serde_json::json;
 use zerzura_core::consent::{self, Choice, PretendSeal, Seal};
-use zerzura_core::fake::{Event, element, rect, window};
+use zerzura_core::fake::{Event, element, file_id, rect, window};
 use zerzura_core::install::{self, Changed, Entry, Pick, Process, Reply, System, change_mode, choose_secrets};
-use zerzura_core::platform::{Role, WindowId};
+use zerzura_core::platform::{FileId, Role, WindowId};
 use zerzura_core::presence::Answer;
 use zerzura_core::program::sample;
-use zerzura_core::{Result, server};
+use zerzura_core::{Result, secrets, server};
 
 const SEAL: PretendSeal = PretendSeal("S-1-5-21-7");
 const QUESTION: WindowId = WindowId(70);
@@ -111,6 +112,9 @@ impl System for Computer<'_> {
     }
     fn exists(&self, path: &Path) -> bool {
         path.exists()
+    }
+    fn file_id(&self, path: &Path) -> io::Result<FileId> {
+        file_id(path)
     }
     fn remove(&self, path: &Path) -> io::Result<()> {
         fs::remove_file(path).or_else(|e| if e.kind() == io::ErrorKind::NotFound { Ok(()) } else { Err(e) })
@@ -317,21 +321,26 @@ fn an_assistant_cannot_turn_on_bypass_with_a_copy_of_zerzura() {
 }
 
 #[test]
-fn the_folder_with_the_secrets_is_chosen_on_the_screen_while_no_assistant_can_answer() {
+fn secrets_are_given_to_zerzura_on_the_screen_while_no_assistant_can_answer() {
     let real = Setup::safe();
     let port = real.connect().peer_addr().unwrap().port();
     let installed = Installed::new("secrets", port);
     let (settings, sealed) = (installed.0.join("config.json"), installed.0.join("secrets.sealed"));
     let (folder, other) = (installed.0.join("keys"), installed.0.join("downloads"));
-    for (folder, name) in [(&folder, "bank.env"), (&other, "photo.png")] {
+    for (folder, name) in [(&folder, "bank.env"), (&folder, "shop.env"), (&other, "photo.png")] {
         fs::create_dir_all(folder).unwrap();
         fs::write(folder.join(name), "password=a long password").unwrap();
     }
-    let folder = fs::canonicalize(folder).unwrap();
-    let (answer, asked) = (Cell::new(None), RefCell::new(Vec::new()));
+    let answers = RefCell::new(VecDeque::new());
     let question = || {
         assert!(TcpListener::bind(("127.0.0.1", port)).is_err(), "another server could take the place of the real one");
-        answer.get()
+        let answer = answers.borrow_mut().pop_front().expect("one question too many");
+        if answer == Some(7) {
+            // Meanwhile, somebody changes one of the files.
+            fs::write(folder.join("shop.env"), "password=another one").unwrap();
+            return Some(1);
+        }
+        answer
     };
     let computer = Computer {
         program: installed.setup().program().display().to_string(),
@@ -340,45 +349,55 @@ fn the_folder_with_the_secrets_is_chosen_on_the_screen_while_no_assistant_can_an
         assistant: &question,
         asked: Cell::new(0),
     };
-    let chosen = || -> Option<String> { Some(install::read_settings(&settings).unwrap().get("secrets")?.as_str()?.to_owned()) };
-    let choose = |folder: Option<&Path>, pressed: Option<usize>| {
-        answer.set(pressed);
-        let before = computer.asked.get();
+    let before = fs::read(&settings).unwrap();
+    let choose = |folder: Option<&Path>, pressed: &[Option<usize>]| {
+        answers.borrow_mut().extend(pressed);
         let result = choose_secrets(&computer, &installed.setup(), folder).map(|changed| {
             assert!(changed.not_back.is_none(), "{changed:?}");
-            changed.to.is_some()
+            changed.to
         });
-        asked.borrow_mut().push(computer.asked.get() - before);
+        assert!(answers.borrow().is_empty(), "too few questions");
+        assert_eq!(fs::read(&settings).unwrap(), before, "the settings tell nothing about it");
         result
     };
+    let names = || secrets::Secrets::new(settings.clone()).list(&SEAL).map(|all| all.into_iter().map(|(name, _)| name).collect::<Vec<_>>());
+    let files = || fs::read_dir(&folder).unwrap().count();
 
     // What cannot be right is told while the server still runs.
-    assert!(choose(Some(&other), Some(1)).unwrap_err().message.contains("photo.png"));
-    assert!(choose(Some(&installed.0), Some(1)).is_err());
+    assert!(choose(Some(&other), &[]).unwrap_err().message.contains("photo.png"));
+    assert!(choose(Some(&installed.0), &[]).is_err());
     assert!(computer.server.borrow().is_some());
 
     for refused in [None, Some(0)] {
-        assert!(!choose(Some(&folder), refused).unwrap());
-        assert_eq!((chosen(), sealed.exists()), (None, false), "{refused:?}");
+        assert_eq!(choose(Some(&folder), &[refused]).unwrap(), None);
+        assert!(!sealed.exists() && names().is_err(), "{refused:?}");
     }
-    assert!(choose(Some(&folder), Some(1)).unwrap());
-    assert_eq!((chosen().as_deref(), sealed.exists()), (folder.to_str(), true));
-    let (kept, before) = (fs::read(&sealed).unwrap(), fs::read(&settings).unwrap());
+    // The first choice leaves the files where they are, and so does closing the window.
+    for left in [None, Some(0)] {
+        assert_eq!(choose(Some(&folder), &[Some(1), left]).unwrap(), Some(vec![]));
+        assert_eq!((names().unwrap(), files()), (vec!["bank".to_owned(), "shop".into()], 2), "{left:?}");
+    }
+    let shop = fs::canonicalize(&folder).unwrap().join("shop.env");
+    assert_eq!(choose(Some(&folder), &[Some(1), Some(7)]).unwrap(), Some(vec![shop.clone()]), "it was changed meanwhile");
+    assert_eq!((files(), names().unwrap().len()), (1, 2));
+    assert_eq!(choose(Some(&folder), &[Some(1), Some(1)]).unwrap(), Some(vec![]));
+    assert_eq!((files(), names().unwrap().len()), (0, 2));
+    assert!(choose(Some(&folder), &[]).unwrap_err().message.contains("no file in it"));
+
+    let kept = fs::read(&sealed).unwrap();
     for refused in [None, Some(0)] {
-        assert!(!choose(None, refused).unwrap());
-        assert_eq!((chosen().as_deref(), fs::read(&sealed).unwrap()), (folder.to_str(), kept.clone()), "{refused:?}");
+        assert_eq!(choose(None, &[refused]).unwrap(), None);
+        assert_eq!(fs::read(&sealed).unwrap(), kept, "{refused:?}");
     }
-    assert!(choose(None, Some(1)).unwrap());
-    assert_eq!((chosen(), sealed.exists()), (None, false));
-    assert_eq!(install::read_settings(&settings).unwrap()["port"], port, "the other settings stay");
+    assert_eq!(choose(None, &[Some(1)]).unwrap(), Some(vec![]));
+    assert!(!sealed.exists() && names().is_err());
 
     // Somebody kept a copy, and puts it back.
     fs::write(&sealed, kept).unwrap();
-    assert!(choose(None, Some(1)).unwrap_err().message.contains("uses no secrets"));
+    assert!(names().is_err());
+    assert!(choose(None, &[]).unwrap_err().message.contains("keeps no secrets"));
     assert!(!sealed.exists());
-    fs::write(&settings, before).unwrap();
     assert_eq!(SEAL.number(&sealed.display().to_string().to_lowercase()), None);
-    assert_eq!(*asked.borrow(), [0, 0, 1, 1, 1, 1, 1, 1, 0]);
 }
 
 /// The same way with a program that is not Zerzura works, so it is Zerzura that is refused above and nothing else.

@@ -1,22 +1,22 @@
-//! Passwords the assistant can use without ever seeing them. It names a secret, and Zerzura reads it from the one
-//! folder the owner chose. A secret is tied to the places where the owner allowed it: a page or an app that only looks
-//! like the right one is another place.
+//! Passwords the assistant can use without ever seeing them. The owner gives them to Zerzura, which keeps them sealed, and
+//! the assistant names one. A secret is tied to the places where the owner allowed it: a page or an app that only looks like
+//! the right one is another place.
 
 use std::fmt::{self, Display, Formatter};
 use std::fs::{self, DirEntry, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::SystemTime;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 pub use zeroize::Zeroizing;
 
-use crate::config::Config;
 use crate::consent::Seal;
 use crate::files::{is_local, show};
-use crate::install::{new_key, read_settings};
-use crate::platform::{Files, Surroundings};
+use crate::guard::{TOO_SHORT, can_be_hidden};
+use crate::install::new_key;
+use crate::mode::odd_switch;
+use crate::platform::{FileId, Surroundings};
 use crate::{Error, ErrorKind, Result, lock};
 
 const LARGEST_FILE: usize = 64 * 1024;
@@ -24,11 +24,10 @@ const LARGEST_FILE: usize = 64 * 1024;
 const LONGEST: usize = 1000;
 /// In bytes. A name longer than this is more likely a value that has none.
 const LONGEST_NAME: usize = 40;
-const HOW_TO: &str = "To choose one, the user runs: zerzura secrets <folder>";
-
-fn failed(message: impl Display) -> Error {
-    Error::new(ErrorKind::Failed, format!("{message} Nothing was filled in."))
-}
+const HOW_TO: &str = "To add some, the user runs: zerzura secrets <folder>";
+/// What everybody may see.
+const NAMES: [&str; 6] = ["username", "email", "user", "login", "nama", "pengguna"];
+const SECRETS: [&str; 5] = ["password", "pin", "code", "kode", "sandi"];
 
 /// It has no `Debug`, so it cannot end up in a message by accident. It is wiped from memory when it is dropped.
 pub struct Secret(Zeroizing<String>);
@@ -36,6 +35,18 @@ pub struct Secret(Zeroizing<String>);
 impl Secret {
     pub fn text(&self) -> &str {
         &self.0
+    }
+}
+
+impl Serialize for Secret {
+    fn serialize<S: Serializer>(&self, to: S) -> std::result::Result<S::Ok, S::Error> {
+        to.serialize_str(self.text())
+    }
+}
+
+impl<'de> Deserialize<'de> for Secret {
+    fn deserialize<D: Deserializer<'de>>(from: D) -> std::result::Result<Self, D::Error> {
+        Ok(Self(Zeroizing::new(String::deserialize(from)?)))
     }
 }
 
@@ -48,8 +59,10 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub fn of(field: &str) -> Self {
-        if ["username", "email"].iter().any(|name| name.eq_ignore_ascii_case(field)) { Self::Name } else { Self::Secret }
+    /// Nothing for any other word, because it does not tell whether everybody may see the value.
+    pub fn of(field: &str) -> Option<Self> {
+        let is_in = |words: &[&str]| words.iter().any(|word| word.eq_ignore_ascii_case(field));
+        if is_in(&NAMES) { Some(Self::Name) } else { is_in(&SECRETS).then_some(Self::Secret) }
     }
 }
 
@@ -87,12 +100,20 @@ impl Place {
         match surroundings {
             Surroundings::Program(_) => Ok(Self::App(program)),
             Surroundings::Viewer(_) => Ok(Self::Viewer(program)),
-            Surroundings::Pages { addresses, .. } => {
+            Surroundings::Pages { addresses, started_with, .. } => {
                 let Some(mut hosts) = addresses.iter().map(|address| host(address)).collect::<Option<Vec<_>>>() else {
                     return refused("The page of this field, or a page around it, has no address that starts with https.");
                 };
                 if hosts.is_empty() {
                     return refused("The address of this page cannot be read.");
+                }
+                // Some switches let another computer answer for a site, or let other programs into the browser.
+                let Some(args) = started_with else { return refused("Zerzura cannot tell how this browser was started.") };
+                if let Some(switch) = args.iter().find_map(|arg| odd_switch(arg)) {
+                    return refused(&format!(
+                        "This browser was started with --{switch}, so its pages may not be what they say. It must be closed and opened \
+without that first."
+                    ));
                 }
                 let host = hosts.remove(0);
                 let mut within: Vec<String> = Vec::new();
@@ -117,7 +138,7 @@ impl Place {
     }
 
     /// Whether the yes for the `allowed` place also counts here.
-    fn is_covered_by(&self, allowed: &Self) -> bool {
+    pub fn is_covered_by(&self, allowed: &Self) -> bool {
         match (self, allowed) {
             (Self::App(this), Self::App(allowed)) | (Self::Viewer(this), Self::Viewer(allowed)) => this == allowed,
             (Self::Site { host, within, browser }, Self::Site { host: site, within: around, browser: shown_in }) => {
@@ -166,32 +187,42 @@ fn belongs_to(host: &str, allowed: &str) -> bool {
     host == allowed || is_below() && name(host).is_some() && name(host) == name(allowed)
 }
 
-/// One file with secrets, as it is called on the disk. Another file under the same name has another number.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Named {
-    pub name: String,
-    number: String,
-}
-
 /// Where one kind of value of a secret was used with the yes of the owner.
 #[derive(Serialize, Deserialize)]
 struct Tie {
     secret: String,
-    number: String,
     kind: Kind,
     place: Place,
 }
 
 impl Tie {
     /// Who may know the secret may know the name that goes with it.
-    fn is_for(&self, secret: &Named, kind: Kind) -> bool {
-        (self.kind == kind || kind == Kind::Name) && self.number == secret.number && self.secret == secret.name.to_lowercase()
+    fn is_for(&self, secret: &str, kind: Kind) -> bool {
+        (self.kind == kind || kind == Kind::Name) && is_same(&self.secret, secret)
     }
 }
 
+/// Names are compared the way Windows compares those of files.
+fn is_same(name: &str, other: &str) -> bool {
+    name.to_lowercase() == other.to_lowercase()
+}
+
+/// One secret: the name of its file without the ending, and what was in there.
 #[derive(Serialize, Deserialize)]
+struct Entry {
+    name: String,
+    fields: Vec<(String, Secret)>,
+}
+
+impl Entry {
+    fn fields(&self) -> Vec<String> {
+        self.fields.iter().map(|(field, _)| field.clone()).collect()
+    }
+}
+
+#[derive(Default, Serialize, Deserialize)]
 struct Kept {
-    folder: String,
+    secrets: Vec<Entry>,
     ties: Vec<Tie>,
 }
 
@@ -200,51 +231,66 @@ pub fn file(settings: &Path) -> PathBuf {
     settings.with_file_name("secrets.sealed")
 }
 
+/// Where it is written first. A power cut can leave it there.
+pub fn new_file(settings: &Path) -> PathBuf {
+    settings.with_file_name("secrets.sealed.new")
+}
+
 /// The sealed file as Windows compares paths.
 fn name(settings: &Path) -> String {
     let file = file(settings);
     show(&std::path::absolute(&file).unwrap_or(file)).to_lowercase()
 }
 
-/// Other sealed files start with another word, and a copy from another user, from another folder or from before the last
-/// choice does not fit.
+/// Other sealed files start with another word, and a copy from another user, from another folder or from before the owner
+/// stopped it does not fit.
 fn start(settings: &Path, seal: &dyn Seal) -> Result<String> {
     let name = name(settings);
-    let number = seal.number(&name).ok_or_else(|| Error::new(ErrorKind::NotFound, "No folder with secrets is chosen."))?;
+    let number = seal.number(&name).ok_or_else(|| Error::new(ErrorKind::NotFound, "No secrets are kept."))?;
     Ok(format!("secrets\n{}\n{name}\n{number}\n", seal.user()?))
 }
 
-/// From here on, no choice counts, and no yes for a secret, whatever the settings say and whatever lies next to them.
+/// From here on, whatever lies next to the settings counts for nothing.
 pub fn forget(settings: &Path, seal: &dyn Seal) -> Result<()> {
     seal.set_number(&name(settings), None)
+}
+
+pub fn are_kept(settings: &Path, seal: &dyn Seal) -> bool {
+    Kept::read(settings, seal).is_some()
 }
 
 impl Kept {
     /// Whatever cannot be read counts as nothing.
     fn read(settings: &Path, seal: &dyn Seal) -> Option<Self> {
-        let text = seal.open(&fs::read(file(settings)).ok()?)?;
+        let text = Zeroizing::new(seal.open(&fs::read(file(settings)).ok()?)?);
         serde_json::from_str(text.strip_prefix(&start(settings, seal).ok()?)?).ok()
     }
 
     fn write(&self, settings: &Path, seal: &dyn Seal) -> Result<()> {
-        let kept = serde_json::to_string(self).map_err(|e| Error::new(ErrorKind::Failed, e.to_string()))?;
-        write_whole(&file(settings), &seal.seal(&(start(settings, seal)? + &kept))?)
+        let failed = |text: String| Error::new(ErrorKind::Failed, text);
+        let mut text = Zeroizing::new(start(settings, seal)?);
+        text.push_str(&Zeroizing::new(serde_json::to_string(self).map_err(|e| failed(e.to_string()))?));
+        let (file, sealed) = (file(settings), seal.seal(&text)?);
+        let new = new_file(settings);
+        let could_not = |e: io::Error| failed(format!("Could not write {}: {e}.", file.display()));
+        let write = |mut to: File| to.write_all(&sealed).and_then(|()| to.sync_all());
+        File::create(&new).and_then(write).map_err(could_not)?;
+        // The files these came from may be gone soon, and so is what was kept until now.
+        let read = fs::read(&new).ok().and_then(|sealed| seal.open(&sealed)).map(Zeroizing::new);
+        if read.as_ref() != Some(&text) {
+            let _ = fs::remove_file(&new);
+            return Err(failed(format!("{} cannot be read back.", new.display())));
+        }
+        fs::rename(&new, &file).map_err(|e| {
+            let _ = fs::remove_file(&new);
+            could_not(e)
+        })
     }
 }
 
-/// All of it, or nothing.
-fn write_whole(file: &Path, contents: &[u8]) -> Result<()> {
-    let new = PathBuf::from(format!("{}.new", file.display()));
-    let written = File::create(&new).and_then(|mut new| {
-        new.write_all(contents)?;
-        new.sync_all()
-    });
-    written
-        .and_then(|()| fs::rename(&new, file))
-        .map_err(|e| Error::new(ErrorKind::Failed, format!("Could not write {}: {e}.", file.display())))
-}
-
 const ONLY_SECRETS: &str = "Choose a folder that holds nothing but the files with the secrets, which end in .env.";
+/// Windows puts these into folders by itself.
+const FROM_WINDOWS: [&str; 2] = ["desktop.ini", "thumbs.db"];
 
 /// The name of the secret in this file, when it is one by its ending.
 fn name_of(entry: &DirEntry) -> Option<String> {
@@ -253,178 +299,176 @@ fn name_of(entry: &DirEntry) -> Option<String> {
     (!name.is_empty() && ending.eq_ignore_ascii_case("env")).then(|| name.to_owned())
 }
 
-/// Looks at a folder before the owner is asked about it. Returns its real path.
-pub fn check_folder(folder: &Path, data_dir: &Path) -> Result<PathBuf> {
-    let wrong = |text: String| Error::new(ErrorKind::Invalid, format!("{}: {text}", folder.display()));
+/// Tells one file from all others, whatever it is called.
+type IdOf<'a> = &'a dyn Fn(&Path) -> io::Result<FileId>;
+
+/// The secrets in a folder, to ask the owner about before they are kept.
+pub struct Found {
+    /// The real path.
+    pub folder: PathBuf,
+    secrets: Vec<Entry>,
+    originals: Vec<Original>,
+}
+
+/// A file that a secret came from.
+pub struct Original {
+    pub path: PathBuf,
+    id: FileId,
+    contents: Zeroizing<Vec<u8>>,
+}
+
+impl Original {
+    /// Whether it holds more than its secrets. Comments are not kept.
+    pub fn has_comments(&self) -> bool {
+        let ends_in_one = |line: &str| line.split_once('=').is_some_and(|(_, value)| unquoted(value.trim()).is_ok_and(|(_, more)| more));
+        let has_one = |line: &str| line.trim_start().starts_with('#') || ends_in_one(line);
+        std::str::from_utf8(&self.contents).is_ok_and(|text| text.trim_start_matches('\u{feff}').lines().any(has_one))
+    }
+
+    /// `false` when it is still there: it is another file by now, or it was changed, or Windows does not let go of it.
+    pub fn delete(&self, id_of: IdOf) -> bool {
+        let is_it = || id_of(&self.path).is_ok_and(|id| id == self.id) && contents(&self.path).is_ok_and(|now| now == self.contents);
+        is_it() && fs::remove_file(&self.path).is_ok()
+    }
+}
+
+/// Reads all secrets in a folder, or says what is wrong with it.
+pub fn find(folder: &Path, id_of: IdOf) -> Result<Found> {
+    let wrong = |path: &Path, text: &str| Error::new(ErrorKind::Invalid, format!("{}: {text} Nothing was changed.", path.display()));
+    let unreadable = |e: io::Error| wrong(folder, &format!("{e}."));
     if !is_local(folder) {
-        return Err(wrong("The folder must be on this computer.".into()));
+        return Err(wrong(folder, "The folder must be on this computer."));
     }
-    let real = |path: &Path| fs::canonicalize(path).map_err(|e| wrong(format!("{e}.")));
-    let found = real(folder)?;
-    if !found.is_dir() {
-        return Err(wrong("This is no folder.".into()));
+    let real = PathBuf::from(show(&fs::canonicalize(folder).map_err(unreadable)?));
+    if !real.is_dir() {
+        return Err(wrong(folder, "This is no folder."));
     }
-    // All of it is closed to the assistant from then on.
-    if found.parent().is_none() || real(data_dir)?.starts_with(&found) {
-        return Err(wrong(ONLY_SECRETS.into()));
-    }
-    for entry in fs::read_dir(&found).map_err(|e| wrong(format!("{e}.")))? {
-        let entry = entry.map_err(|e| wrong(format!("{e}.")))?;
-        if name_of(&entry).is_none() || !entry.file_type().is_ok_and(|kind| kind.is_file()) {
-            return Err(wrong(format!("{ONLY_SECRETS} There is also {:?}.", entry.file_name().to_string_lossy())));
+    let mut found = Found { folder: real, secrets: Vec::new(), originals: Vec::new() };
+    let mut entries = fs::read_dir(&found.folder).map_err(unreadable)?.collect::<io::Result<Vec<_>>>().map_err(unreadable)?;
+    entries.sort_by_key(DirEntry::file_name);
+    for entry in entries {
+        let (path, file) = (entry.path(), entry.file_name().to_string_lossy().into_owned());
+        if FROM_WINDOWS.contains(&file.to_lowercase().as_str()) {
+            continue;
         }
+        let name = name_of(&entry).filter(|_| entry.file_type().is_ok_and(|kind| kind.is_file()));
+        let name = name.ok_or_else(|| wrong(folder, &format!("{ONLY_SECRETS} There is also {file:?}.")))?;
+        if found.secrets.iter().any(|known| is_same(&known.name, &name)) {
+            return Err(wrong(&path, "There is another one, and only the capitals differ."));
+        }
+        let id = id_of(&path).map_err(|e| wrong(&path, &format!("It cannot be read: {e}.")))?;
+        let contents = contents(&path).map_err(|e| wrong(&path, &e.message))?;
+        let fields = read(&contents).map_err(|e| wrong(&path, &e.message))?;
+        found.secrets.push(Entry { name, fields });
+        found.originals.push(Original { path, id, contents });
     }
-    Ok(PathBuf::from(show(&found)))
+    if found.secrets.is_empty() { Err(wrong(folder, "There is no file in it that ends in .env.")) } else { Ok(found) }
 }
 
-/// Uses the secrets in this folder from the next start on. Only for when the owner said yes on the screen, after
-/// [`check_folder`], whose answer this needs. Where secrets of another folder were used is forgotten.
-pub fn register(shown: &Path, settings: &Path, data_dir: &Path, seal: &dyn Seal) -> Result<()> {
-    let folder = show(&check_folder(shown, data_dir)?);
-    if folder != show(shown) {
-        return Err(Error::new(ErrorKind::Failed, format!("{} leads to {folder} now. Nothing was changed.", shown.display())));
+impl Found {
+    /// The names of the secrets, and of what each of them holds.
+    pub fn names(&self) -> Vec<String> {
+        self.secrets.iter().map(|secret| format!("{} ({})", secret.name, secret.fields().join(", "))).collect()
     }
-    let mut all = read_settings(settings)?;
-    let ties = Kept::read(settings, seal).filter(|kept| kept.folder == folder).map(|kept| kept.ties).unwrap_or_default();
-    all.insert("secrets".into(), folder.clone().into());
-    let text = serde_json::to_string_pretty(&all).map_err(|e| Error::new(ErrorKind::Failed, e.to_string()))?;
-    write_whole(settings, text.as_bytes())?;
-    seal.set_number(&name(settings), Some(&new_key()?))?;
-    Kept { folder, ties }.write(settings, seal)
+
+    /// Only for when the owner said yes on the screen. They take the place of those that have the same name, and may be
+    /// used where those were allowed. The others stay.
+    pub fn keep(self, settings: &Path, seal: &dyn Seal) -> Result<Vec<Original>> {
+        let mut kept = match Kept::read(settings, seal) {
+            Some(kept) => kept,
+            None if seal.number(&name(settings)).is_some() && file(settings).exists() => {
+                let text = "Zerzura keeps secrets already, but cannot open them now. Nothing was changed. Try again. If that does not help, \
+delete them with zerzura secrets --off, and start over with all of them.";
+                return Err(Error::new(ErrorKind::Failed, text));
+            }
+            None => {
+                seal.set_number(&name(settings), Some(&new_key()?))?;
+                Kept::default()
+            }
+        };
+        kept.secrets.retain(|old| !self.secrets.iter().any(|new| is_same(&old.name, &new.name)));
+        kept.secrets.extend(self.secrets);
+        kept.secrets.sort_by_key(|secret| secret.name.to_lowercase());
+        kept.write(settings, seal)?;
+        Ok(self.originals)
+    }
 }
 
+/// The secrets that the owner gave to Zerzura. They are read anew each time, so none of them waits in memory.
 pub struct Secrets {
     settings: PathBuf,
-    /// Nothing when the owner chose none.
-    folder: Option<PathBuf>,
-    ties: Mutex<Vec<Tie>>,
-    /// The files that were read for [`Secrets::look`], as they were then.
-    seen: Mutex<Vec<Stamp>>,
+    changing: Mutex<()>,
 }
 
-/// The name of a file, how long it is, and when it was written.
-type Stamp = (String, u64, Option<SystemTime>);
-
 impl Secrets {
-    /// The word in the settings is not enough, because an assistant could type it there.
-    pub fn new(config: &Config, seal: &dyn Seal) -> Self {
-        let named = config.secrets.as_ref().map(|folder| show(folder));
-        if named.is_none() {
-            // So the last choice does not count again once somebody types the folder there.
-            let _ = forget(&config.settings, seal);
-        }
-        let kept = Kept::read(&config.settings, seal).filter(|kept| Some(&kept.folder) == named.as_ref());
-        let (folder, ties) = kept.map(|kept| (PathBuf::from(kept.folder), kept.ties)).unzip();
-        Self { settings: config.settings.clone(), folder, ties: Mutex::new(ties.unwrap_or_default()), seen: Mutex::default() }
+    pub fn new(settings: PathBuf) -> Self {
+        Self { settings, changing: Mutex::default() }
     }
 
-    pub fn are_chosen(&self) -> bool {
-        self.folder.is_some()
+    fn kept(&self, seal: &dyn Seal) -> Result<Kept> {
+        Kept::read(&self.settings, seal).ok_or_else(|| Error::new(ErrorKind::NotFound, format!("The user keeps no secrets here. {HOW_TO}")))
     }
 
-    fn files(&self) -> Result<Vec<(String, DirEntry)>> {
-        let Some(folder) = &self.folder else {
-            return Err(failed(format!("The user has not chosen a folder for secrets. {HOW_TO}")));
-        };
-        let unreadable = |e: io::Error| failed(format!("The folder with the secrets cannot be read: {e}."));
-        if show(&fs::canonicalize(folder).map_err(unreadable)?) != show(folder) {
-            return Err(failed(format!("The folder with the secrets was replaced by a link. {HOW_TO}")));
-        }
-        let mut files = Vec::new();
-        for entry in fs::read_dir(folder).map_err(unreadable)? {
-            let entry = entry.map_err(unreadable)?;
-            files.extend(name_of(&entry).map(|name| (name, entry)));
-        }
-        files.sort_by(|a, b| a.0.cmp(&b.0));
-        Ok(files)
+    /// The names of all secrets, with the names of what each of them holds.
+    pub fn list(&self, seal: &dyn Seal) -> Result<Vec<(String, Vec<String>)>> {
+        Ok(self.kept(seal)?.secrets.iter().map(|secret| (secret.name.clone(), secret.fields())).collect())
     }
 
-    /// The names of all secrets, with the names of what each of them holds, or what is wrong with it.
-    pub fn list(&self) -> Result<Vec<(String, Result<Vec<String>>)>> {
-        let fields = |entry: &DirEntry| Ok(read(entry)?.into_iter().map(|(field, _)| field).collect());
-        Ok(self.files()?.into_iter().map(|(name, entry)| (name, fields(&entry))).collect())
+    /// Hands over every value that must stay hidden.
+    pub fn show_hidden(&self, seal: &dyn Seal, mut found: impl FnMut(&str)) {
+        let secrets = self.kept(seal).map(|kept| kept.secrets).unwrap_or_default();
+        let fields = secrets.iter().flat_map(|secret| &secret.fields);
+        fields.filter(|(field, _)| Kind::of(field) != Some(Kind::Name)).for_each(|(_, value)| found(value.text()));
     }
 
-    /// Hands over every value that must stay hidden, from files that are new or were changed since the last time.
-    pub fn look(&self, mut found: impl FnMut(&str)) {
-        let Ok(files) = self.files() else { return };
-        let mut seen = lock(&self.seen);
-        let before = std::mem::take(&mut *seen);
-        for (name, entry) in files {
-            let Ok(about) = fs::symlink_metadata(entry.path()) else { continue };
-            let stamp = (name, about.len(), about.modified().ok());
-            if !before.contains(&stamp) {
-                // One that cannot be read now is tried again the next time.
-                let Ok(fields) = read(&entry) else { continue };
-                let hidden = fields.iter().filter(|(field, _)| Kind::of(field) == Kind::Secret);
-                hidden.for_each(|(_, value)| found(value.text()));
-            }
-            seen.push(stamp);
-        }
-    }
-
-    /// The secret as it is called on the disk, and the value of one of its fields. No path is ever made of `name`.
-    pub fn get(&self, name: &str, field: &str, disk: &dyn Files) -> Result<(Named, Secret)> {
-        let files = self.files()?;
-        let names = || files.iter().map(|(name, _)| format!("{name:?}")).collect::<Vec<_>>().join(", ");
-        let is_it = |found: &&(String, DirEntry)| found.0.to_lowercase() == name.to_lowercase();
+    /// The name of the secret as the owner wrote it, and the value of one of its fields.
+    pub fn get(&self, name: &str, field: &str, seal: &dyn Seal) -> Result<(String, Secret)> {
         let missing = |text: String| Error::new(ErrorKind::NotFound, format!("{text} Nothing was filled in."));
-        let (found, entry) = match files.iter().filter(is_it).collect::<Vec<_>>()[..] {
-            [found] => found,
-            [] if files.is_empty() => return Err(missing("The folder with the secrets is empty.".into())),
-            [] => return Err(missing(format!("There is no secret {name:?}. There is: {}.", names()))),
-            _ => return Err(missing(format!("There are several secrets {name:?} that differ only in capitals."))),
+        let mut secrets = self.kept(seal).map_err(|e| missing(e.message))?.secrets;
+        let Some(at) = secrets.iter().position(|secret| is_same(&secret.name, name)) else {
+            let names: Vec<_> = secrets.iter().map(|secret| format!("{:?}", secret.name)).collect();
+            return Err(missing(format!("There is no secret {name:?}. There is: {}.", names.join(", "))));
         };
-        let mut fields = read(entry).map_err(|e| failed(format!("The secret {found:?} cannot be used: {}", e.message)))?;
-        let at = fields.iter().position(|(known, _)| known.eq_ignore_ascii_case(field));
-        let Some(at) = at else {
+        let Entry { name, mut fields } = secrets.swap_remove(at);
+        let Some(at) = fields.iter().position(|(known, _)| known.eq_ignore_ascii_case(field)) else {
             let known: Vec<_> = fields.iter().map(|(known, _)| format!("{known:?}")).collect();
-            return Err(missing(format!("The secret {found:?} has no {field:?}. It has: {}.", known.join(", "))));
+            return Err(missing(format!("The secret {name:?} has no {field:?}. It has: {}.", known.join(", "))));
         };
-        let id = disk.file_id(&entry.path()).map_err(|e| failed(format!("The secret {found:?} cannot be told from others: {e}.")))?;
-        Ok((Named { name: found.clone(), number: format!("{:x}-{:x}", id.disk, id.number) }, fields.swap_remove(at).1))
+        Ok((name, fields.swap_remove(at).1))
     }
 
-    /// Whether the owner already allowed this kind of value of the secret at this place.
-    pub fn is_known(&self, secret: &Named, kind: Kind, place: &Place) -> bool {
-        lock(&self.ties).iter().any(|tie| tie.is_for(secret, kind) && place.is_covered_by(&tie.place))
-    }
-
-    /// Where this kind of value of the secret was used so far.
-    pub fn places(&self, secret: &Named, kind: Kind) -> Vec<Place> {
-        lock(&self.ties).iter().filter(|tie| tie.is_for(secret, kind)).map(|tie| tie.place.clone()).collect()
+    /// Where the owner already allowed this kind of value of the secret.
+    pub fn places(&self, secret: &str, kind: Kind, seal: &dyn Seal) -> Vec<Place> {
+        let ties = self.kept(seal).map(|kept| kept.ties).unwrap_or_default();
+        ties.into_iter().filter(|tie| tie.is_for(secret, kind)).map(|tie| tie.place).collect()
     }
 
     /// The owner said yes, and it was filled in.
-    pub fn remember(&self, secret: &Named, kind: Kind, place: Place, seal: &dyn Seal) -> Result<()> {
-        if self.is_known(secret, kind, &place) {
+    pub fn remember(&self, secret: &str, kind: Kind, place: Place, seal: &dyn Seal) -> Result<()> {
+        let _changing = lock(&self.changing);
+        let mut kept = self.kept(seal)?;
+        if !kept.secrets.iter().any(|known| is_same(&known.name, secret)) {
+            return Err(Error::new(ErrorKind::Stale, "This secret is not kept anymore."));
+        }
+        if kept.ties.iter().any(|tie| tie.is_for(secret, kind) && place.is_covered_by(&tie.place)) {
             return Ok(());
         }
-        let mut ties = lock(&self.ties);
-        // The owner may have chosen another folder meanwhile, or none, and that must not be undone.
-        let kept = Kept::read(&self.settings, seal).filter(|kept| self.folder.as_ref().is_some_and(|folder| show(folder) == kept.folder));
-        let mut kept = kept.ok_or_else(|| Error::new(ErrorKind::Stale, "The folder with the secrets is no longer the chosen one."))?;
-        kept.ties.push(Tie { secret: secret.name.to_lowercase(), number: secret.number.clone(), kind, place });
-        let written = kept.write(&self.settings, seal);
-        *ties = kept.ties;
-        written
+        kept.ties.push(Tie { secret: secret.to_owned(), kind, place });
+        kept.write(&self.settings, seal)
     }
 }
 
-/// Everything in one file. No message says anything of what is in it, except its field names.
-fn read(entry: &DirEntry) -> Result<Vec<(String, Secret)>> {
-    let wrong = |text: &str| Error::new(ErrorKind::Failed, text);
+/// What is in a file. No message about it says anything of that, except the names of its fields.
+fn contents(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
     let unreadable = |e: io::Error| Error::new(ErrorKind::Failed, format!("It cannot be read: {e}."));
-    if !entry.file_type().map_err(unreadable)?.is_file() {
-        return Err(wrong("It is a link or a folder, and only files count."));
-    }
     // Made as large as it can get at once: growing would leave pieces behind in memory.
     let mut bytes = Zeroizing::new(Vec::with_capacity(LARGEST_FILE + 1));
-    File::open(entry.path()).map_err(unreadable)?.take(LARGEST_FILE as u64 + 1).read_to_end(&mut bytes).map_err(unreadable)?;
-    if bytes.len() > LARGEST_FILE {
-        return Err(wrong("It is too large."));
-    }
-    let text = std::str::from_utf8(&bytes).map_err(|_| wrong("It is not saved as UTF-8."))?;
+    File::open(path).map_err(unreadable)?.take(LARGEST_FILE as u64 + 1).read_to_end(&mut bytes).map_err(unreadable)?;
+    if bytes.len() > LARGEST_FILE { Err(Error::new(ErrorKind::Failed, "It is too large.")) } else { Ok(bytes) }
+}
+
+fn read(contents: &[u8]) -> Result<Vec<(String, Secret)>> {
+    let text = std::str::from_utf8(contents).map_err(|_| Error::new(ErrorKind::Failed, "It is not saved as UTF-8."))?;
     parse(text.trim_start_matches('\u{feff}'))
 }
 
@@ -441,33 +485,42 @@ fn parse(text: &str) -> Result<Vec<(String, Secret)>> {
         if name.is_empty() || !name.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.')) {
             return Err(wrong("The name before = may only have letters, digits, - _ and a dot."));
         }
-        let value = unquoted(value.trim()).map_err(wrong)?;
+        let (value, _) = unquoted(value.trim()).map_err(wrong)?;
         // A value alone can end in =, and then it must not be told as a name.
         if name.len() > LONGEST_NAME || value.trim().trim_matches('=').is_empty() {
             return Err(wrong("It must have a short name, then = and the value."));
         }
+        let kind = Kind::of(name).ok_or_else(|| {
+            let known = NAMES.iter().chain(&SECRETS).copied().collect::<Vec<_>>().join(", ");
+            wrong(&format!("{name} is no name that Zerzura knows. It knows these: {known}."))
+        })?;
         if fields.iter().any(|(known, _)| known.eq_ignore_ascii_case(name)) {
             return Err(wrong(&format!("There is a second {name}.")));
         }
         if value.chars().any(char::is_control) || value.chars().count() > LONGEST {
             return Err(wrong(&format!("{name} does not fit into a field.")));
         }
+        if kind == Kind::Secret && !can_be_hidden(&value) {
+            return Err(wrong(&format!("{name} is too short to be kept out of answers: {TOO_SHORT}.")));
+        }
         fields.push((name.to_owned(), Secret(value)));
     }
     if fields.is_empty() { Err(Error::new(ErrorKind::Failed, "It is empty.")) } else { Ok(fields) }
 }
 
-/// The value without its quotes, and without a comment behind it. Whatever could be meant in two ways is an error.
-fn unquoted(text: &str) -> std::result::Result<Zeroizing<String>, &'static str> {
+/// The value without its quotes, and whether a comment follows. Whatever could be meant in two ways is an error.
+fn unquoted(text: &str) -> std::result::Result<(Zeroizing<String>, bool), &'static str> {
     let mut value = Zeroizing::new(String::with_capacity(text.len()));
     let quote = match text.chars().next() {
         Some(quote @ ('"' | '\'')) => quote,
         Some('#') => return Err("A value that starts with # must be in single quotes."),
         _ => {
-            let is_comment = |(at, _): &(usize, &str)| text[..*at].ends_with(char::is_whitespace);
-            let end = text.match_indices('#').find(is_comment).map_or(text.len(), |(at, _)| at);
-            value.push_str(text[..end].trim_end());
-            return Ok(value);
+            // Some programs take the rest for a comment, and others do not.
+            if text.match_indices('#').any(|(at, _)| text[..at].ends_with(char::is_whitespace)) {
+                return Err("Put a value that has a space and then # in single quotes, and a comment on a line of its own.");
+            }
+            value.push_str(text);
+            return Ok((value, false));
         }
     };
     let mut letters = text[1..].chars();
@@ -483,7 +536,11 @@ fn unquoted(text: &str) -> std::result::Result<Zeroizing<String>, &'static str> 
         }
     }
     let rest = letters.as_str().trim_start();
-    if rest.is_empty() || rest.starts_with('#') { Ok(value) } else { Err("There is something behind the closing quote.") }
+    if rest.is_empty() || rest.starts_with('#') {
+        Ok((value, !rest.is_empty()))
+    } else {
+        Err("There is something behind the closing quote.")
+    }
 }
 
 #[cfg(test)]
@@ -493,7 +550,7 @@ mod tests {
 
     use super::*;
     use crate::consent::{self, Choice, PretendSeal};
-    use crate::fake::Fake;
+    use crate::fake::file_id;
 
     const ME: PretendSeal = PretendSeal("me");
     const VALUE: &str = "moon light 42";
@@ -565,7 +622,7 @@ mod tests {
 
     fn shown_by(program: &str, addresses: &[&str]) -> Place {
         let addresses = addresses.iter().map(|address| format!("https://{address}/")).collect();
-        Place::of(&Surroundings::Pages { addresses, program: program.into() }).unwrap()
+        Place::of(&Surroundings::Pages { addresses, program: program.into(), started_with: Some(Vec::new()) }).unwrap()
     }
 
     fn viewer(path: &str) -> Place {
@@ -608,10 +665,29 @@ mod tests {
         }
         for wrong in ["", r"C:\", r"C:\Windows\System32\CredentialUIBroker.exe"] {
             assert_eq!(app(wrong).unwrap_err().kind, ErrorKind::Denied, "{wrong}");
-            let pages = Surroundings::Pages { addresses: vec!["https://bank.test/".into()], program: wrong.into() };
+            let pages =
+                Surroundings::Pages { addresses: vec!["https://bank.test/".into()], program: wrong.into(), started_with: Some(Vec::new()) };
             assert_eq!(Place::of(&pages).unwrap_err().kind, ErrorKind::Denied, "{wrong}");
         }
-        assert!(Place::of(&Surroundings::Pages { addresses: Vec::new(), program: BROWSER.into() }).is_err());
+        let nowhere = Surroundings::Pages { addresses: Vec::new(), program: BROWSER.into(), started_with: Some(Vec::new()) };
+        assert!(Place::of(&nowhere).is_err());
+    }
+
+    #[test]
+    fn a_browser_that_may_show_a_false_page_gets_nothing() {
+        let started_with = |args: Option<&[&str]>| {
+            let args = args.map(|args| args.iter().map(|arg| (*arg).to_owned()).collect());
+            Place::of(&Surroundings::Pages { addresses: vec!["https://bank.test/".into()], program: BROWSER.into(), started_with: args })
+        };
+        for usual in [&[][..], &["--profile-directory=Profile 1", "https://bank.test/"], &["--no-startup-window", "/prefetch:5"]] {
+            assert!(started_with(Some(usual)).is_ok(), "{usual:?}");
+        }
+        assert!(message(started_with(None)).contains("cannot tell how this browser was started"));
+        for switch in ["host-resolver-rules", "ignore-certificate-errors", "user-data-dir", "remote-debugging-port", "type"] {
+            let error = started_with(Some(&["--incognito", &format!("--{switch}=x y")])).unwrap_err();
+            assert!(error.message.contains(&format!("--{switch},")) && !error.message.contains("x y"), "{error}");
+            assert_eq!(error.kind, ErrorKind::Denied);
+        }
     }
 
     #[test]
@@ -637,54 +713,77 @@ mod tests {
     #[test]
     fn lines_are_read_as_in_other_env_files() {
         for (line, value) in [
-            ("p=abc", "abc"),
-            ("  p  =  a b c  ", "a b c"),
-            ("export p=abc", "abc"),
-            ("p=a#b", "a#b"),
-            ("p=a #b", "a"),
-            ("p=a=b==", "a=b=="),
-            ("p=a\"b'c", "a\"b'c"),
-            (r"p=a\b", r"a\b"),
-            ("p=\" a # b \"", " a # b "),
-            ("p=\"a\\\"b\\\\c\" # why", "a\"b\\c"),
-            (r"p='a\b#$HOME`'", r"a\b#$HOME`"),
-            ("p='é🔑'", "é🔑"),
+            ("user=abc", "abc"),
+            ("  user  =  a b c  ", "a b c"),
+            ("export user=abc", "abc"),
+            ("user=a#b", "a#b"),
+            ("user=a=b==", "a=b=="),
+            ("user=a\"b'c", "a\"b'c"),
+            (r"user=a\b", r"a\b"),
+            ("user=\" a # b \"", " a # b "),
+            ("user=\"a\\\"b\\\\c\" # why", "a\"b\\c"),
+            (r"user='a\b#$HOME`'", r"a\b#$HOME`"),
+            ("user='é🔑'", "é🔑"),
         ] {
-            assert_eq!(fields(line), Ok(vec![("p".into(), value.into())]), "{line}");
+            assert_eq!(fields(line), Ok(vec![("user".into(), value.into())]), "{line}");
         }
-        let several = fields("# bank\r\n\r\nusername=me\r\npassword=x y\r\n").unwrap();
-        assert_eq!(several, [("username".into(), "me".into()), ("password".into(), "x y".into())]);
+        let several = fields("# bank\r\n\r\nusername=me\r\npassword=x y z w v u\r\n").unwrap();
+        assert_eq!(several, [("username".into(), "me".into()), ("password".into(), "x y z w v u".into())]);
     }
 
     #[test]
     fn a_wrong_line_is_named_without_what_is_in_it() {
-        let long = format!("p={}", "moonlight".repeat(200));
+        let long = format!("pin={}", "moonlight".repeat(200));
         for (text, says) in [
             ("", "It is empty."),
             ("# only this\n", "It is empty."),
             ("moonlight", "Line 1: It has no =."),
-            ("a=b\nmoonlight", "Line 2: It has no =."),
+            ("user=b\nmoonlight", "Line 2: It has no =."),
             ("moon light=x", "Line 1: The name"),
             ("=moonlight", "Line 1: The name"),
-            ("p=", "Line 1: It must have"),
-            ("p='  '", "Line 1: It must have"),
+            ("pin=", "Line 1: It must have"),
+            ("pin='  '", "Line 1: It must have"),
             ("moonlight=", "Line 1: It must have"),
             ("moonlight==", "Line 1: It must have"),
             ("moonlight= ==", "Line 1: It must have"),
             ("moonlightmoonlightmoonlightmoonlightmoonl=x", "Line 1: It must have"),
-            ("p=moonlight\nP=moonlight2", "Line 2: There is a second P."),
-            ("p=#moonlight", "single quotes"),
-            ("p=\"moonlight", "no end"),
-            ("p='moonlight", "no end"),
-            ("p='moonlight'2", "behind the closing quote"),
-            ("p=\"moonlight\\n\"", "single quotes"),
-            ("p=\"moonlight\\", "single quotes"),
-            ("p=moon\tlight", "does not fit"),
-            ("p=moon\u{0}light", "does not fit"),
+            ("pin=moonlight\nPIN=moonlight2", "Line 2: There is a second PIN."),
+            ("pin=#moonlight", "single quotes"),
+            ("user=me\npin=light #moon", "Line 2: Put a value that has a space and then # in single quotes"),
+            ("pin=\"moonlight", "no end"),
+            ("pin='moonlight", "no end"),
+            ("pin='moonlight'2", "behind the closing quote"),
+            ("pin=\"moonlight\\n\"", "single quotes"),
+            ("pin=\"moonlight\\", "single quotes"),
+            ("pin=moon\tlight", "does not fit"),
+            ("pin=moon\u{0}light", "does not fit"),
             (long.as_str(), "does not fit"),
         ] {
             let error = fields(text).unwrap_err();
             assert!(error.contains(says) && !error.contains("moon"), "{text:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn only_words_that_tell_who_may_see_the_value_are_taken() {
+        for word in ["username", "email", "user", "login", "nama", "Pengguna"] {
+            assert_eq!(Kind::of(word), Some(Kind::Name), "{word}");
+            assert!(fields(&format!("{word}=x")).is_ok(), "{word}");
+        }
+        for word in ["password", "pin", "code", "kode", "SANDI"] {
+            assert_eq!(Kind::of(word), Some(Kind::Secret), "{word}");
+            assert!(fields(&format!("{word}=moon light")).is_ok(), "{word}");
+            // Nobody could keep these out of an answer, so they could never be filled in.
+            for short in ["abc", "123456", "1234 567"] {
+                let error = fields(&format!("user=me\n{word}={short}")).unwrap_err();
+                assert!(error.contains(&format!("Line 2: {word} is too short")) && !error.contains(short), "{error}");
+            }
+        }
+        for word in ["token", "pass", "user_name", "url", "passwords"] {
+            assert_eq!(Kind::of(word), None, "{word}");
+            let error = fields(&format!("user=me\n{word}=moon light")).unwrap_err();
+            assert!(error.starts_with(&format!("Line 2: {word} is no name that Zerzura knows.")), "{error}");
+            assert!(error.contains("email, user, login") && error.contains("pin, code") && !error.contains("moon"), "{error}");
         }
     }
 
@@ -701,6 +800,8 @@ mod tests {
     fn a_secret_cannot_be_printed() {
         const { assert!(Probe::<String>::SPEAKS) };
         const { assert!(!Probe::<Secret>::SPEAKS) };
+        const { assert!(!Probe::<Found>::SPEAKS) };
+        const { assert!(!Probe::<Original>::SPEAKS) };
     }
 
     /// Zerzura's own folder, and next to it one with a secret.
@@ -718,9 +819,6 @@ mod tests {
             for folder in [home.own(), home.folder()] {
                 fs::create_dir_all(folder).unwrap();
             }
-            fs::write(home.own().join("token"), "t".repeat(40)).unwrap();
-            let settings = serde_json::json!({ "tokenFile": home.own().join("token"), "unknown": 7 });
-            fs::write(home.settings(), settings.to_string()).unwrap();
             home.write("bank.env", format!("password={VALUE}"));
             home
         }
@@ -733,26 +831,33 @@ mod tests {
         fn settings(&self) -> PathBuf {
             self.own().join("config.json")
         }
+        fn sealed(&self) -> PathBuf {
+            file(&self.settings())
+        }
         fn write(&self, name: &str, text: impl AsRef<[u8]>) {
             fs::write(self.folder().join(name), text).unwrap();
         }
-        fn register(&self) -> Result<()> {
-            register(&self.folder(), &self.settings(), &self.own(), &ME)
+        fn find(&self) -> Result<Found> {
+            find(&self.folder(), &file_id)
         }
-        fn config(&self) -> Config {
-            Config::load(&self.settings()).unwrap()
+        fn keep(&self) -> Vec<Original> {
+            self.find().unwrap().keep(&self.settings(), &ME).unwrap()
         }
         fn open(&self) -> Secrets {
-            Secrets::new(&self.config(), &ME)
+            Secrets::new(self.settings())
         }
-    }
-
-    fn get(secrets: &Secrets, name: &str, field: &str) -> Result<(Named, Secret)> {
-        secrets.get(name, field, &Fake::default())
-    }
-
-    fn named(name: &str) -> Named {
-        Named { name: name.into(), number: "1".into() }
+        fn list(&self) -> Result<Vec<(String, Vec<String>)>> {
+            self.open().list(&ME)
+        }
+        fn value(&self, name: &str, field: &str) -> String {
+            self.open().get(name, field, &ME).map(|(_, value)| value.text().to_owned()).unwrap_or_else(|e| e.message)
+        }
+        fn allow(&self, name: &str, kind: Kind, place: Place) -> Result<()> {
+            self.open().remember(name, kind, place, &ME)
+        }
+        fn places(&self, name: &str, kind: Kind) -> Vec<Place> {
+            self.open().places(name, kind, &ME)
+        }
     }
 
     fn message<T>(result: Result<T>) -> String {
@@ -760,95 +865,123 @@ mod tests {
     }
 
     #[test]
-    fn the_folder_counts_only_when_the_owner_chose_it() {
-        let home = Home::new("folder");
-        assert!(message(home.open().list()).contains("zerzura secrets"));
-        home.register().unwrap();
-        let config = home.config();
-        let folder = config.secrets.clone().unwrap();
-        assert_eq!(fs::canonicalize(&folder).unwrap(), fs::canonicalize(home.folder()).unwrap());
-        assert!(config.own_files.contains(&folder), "closed to the file tools");
-        assert_eq!(read_settings(&home.settings()).unwrap()["unknown"], 7);
-        let (name, value) = get(&home.open(), "BANK", "Password").unwrap();
-        assert_eq!((name.name.as_str(), value.text()), ("bank", VALUE));
+    fn the_folder_is_not_needed_anymore_once_the_secrets_are_kept() {
+        let home = Home::new("kept");
+        home.write("Shop.ENV", "\u{feff}username=me@example.com\npin='another one'");
+        assert!(message(home.list()).contains("zerzura secrets"));
+        let found = home.find().unwrap();
+        assert_eq!(found.names(), ["Shop (username, pin)", "bank (password)"]);
+        assert!(home.list().is_err(), "nobody said yes");
+        home.keep();
+        fs::remove_dir_all(home.folder()).unwrap();
+        let wanted = [("bank".to_owned(), vec!["password".to_owned()]), ("Shop".into(), vec!["username".into(), "pin".into()])];
+        assert_eq!(home.list().unwrap(), wanted);
+        assert_eq!((home.value("BANK", "Password").as_str(), home.value("shop", "username").as_str()), (VALUE, "me@example.com"));
+        assert_eq!(home.open().get("shop", "pin", &ME).unwrap().0, "Shop");
 
-        // Somebody writes another folder into the settings.
-        let other = home.0.join("other");
-        fs::create_dir_all(&other).unwrap();
-        fs::write(other.join("bank.env"), "password=other").unwrap();
-        let mut settings = read_settings(&home.settings()).unwrap();
-        settings.insert("secrets".into(), other.display().to_string().into());
-        fs::write(home.settings(), serde_json::to_string(&settings).unwrap()).unwrap();
-        assert!(message(get(&home.open(), "bank", "password")).contains("has not chosen a folder"));
+        let mut hidden = Vec::new();
+        home.open().show_hidden(&ME, |value| hidden.push(value.to_owned()));
+        assert_eq!(hidden, [VALUE, "another one"], "everybody may see the name");
+        for name in ["", "..", "bank.env", "mine/bank", "bank\0"] {
+            assert!(home.value(name, "password").contains("There is no secret"), "{name:?}");
+        }
+        assert!(home.value("bank", "username").contains("has no \"username\". It has: \"password\"."));
+    }
+
+    #[test]
+    fn the_same_name_is_replaced_and_the_rest_stays() {
+        let home = Home::new("merge");
+        home.write("shop.env", "password=another one");
+        home.keep();
+        let (bank, shop) = (page(&["bank.test"]), page(&["shop.test"]));
+        home.allow("bank", Kind::Secret, bank.clone()).unwrap();
+        home.allow("shop", Kind::Secret, shop.clone()).unwrap();
+        fs::remove_file(home.folder().join("shop.env")).unwrap();
+        fs::remove_file(home.folder().join("bank.env")).unwrap();
+        home.write("BANK.env", "username=me\npassword=the newest one");
+        home.write("mail.env", "sandi=and one more");
+        home.keep();
+        let names: Vec<_> = home.list().unwrap().into_iter().map(|(name, _)| name).collect();
+        assert_eq!(names, ["BANK", "mail", "shop"]);
+        assert_eq!((home.value("bank", "password").as_str(), home.value("shop", "password").as_str()), ("the newest one", "another one"));
+        // Only the owner can change them, so what they allowed goes on.
+        assert_eq!((home.places("bank", Kind::Secret), home.places("shop", Kind::Secret)), (vec![bank], vec![shop]));
+        assert!(home.places("mail", Kind::Secret).is_empty());
+    }
+
+    #[test]
+    fn where_a_secret_was_allowed_is_kept() {
+        let home = Home::new("ties");
+        home.write("mail.env", "username=me\npassword=another one");
+        home.keep();
+        let (bank, mail_app) = (page(&["bank.test"]), app(r"C:\Apps\mail.exe").unwrap());
+        assert!(home.places("bank", Kind::Secret).is_empty());
+        for place in [bank.clone(), page(&["login.bank.test"]), mail_app.clone()] {
+            home.allow("Bank", Kind::Secret, place).unwrap();
+        }
+        home.allow("mail", Kind::Name, bank.clone()).unwrap();
+        assert_eq!(home.places("BANK", Kind::Secret), [bank.clone(), mail_app.clone()], "a part of the site is no other place");
+        assert_eq!(home.places("bank", Kind::Name), [bank.clone(), mail_app], "who may know the secret may know the name");
+        assert_eq!((home.places("mail", Kind::Name), home.places("mail", Kind::Secret)), (vec![bank.clone()], vec![]));
+        assert!(home.allow("nope", Kind::Secret, bank).is_err());
     }
 
     #[test]
     fn what_was_sealed_for_something_else_counts_for_nothing() {
         let home = Home::new("sealed");
-        home.register().unwrap();
-        let sealed = file(&home.settings());
-        let text = ME.open(&fs::read(&sealed).unwrap()).unwrap();
+        home.keep();
+        let text = ME.open(&fs::read(home.sealed()).unwrap()).unwrap();
         let (own, user) = (show(&std::path::absolute(home.own()).unwrap()).to_lowercase(), ME.user().unwrap());
         assert!(text.starts_with(&format!("secrets\n{user}\n{own}/secrets.sealed\n")), "{text}");
         for (part, other) in [("secrets\n", "bypass\n"), (user.as_str(), "somebody else"), (own.as_str(), "/other/own")] {
-            fs::write(&sealed, ME.seal(&text.replacen(part, other, 1)).unwrap()).unwrap();
-            assert!(message(home.open().list()).contains("has not chosen a folder"), "{part}");
+            fs::write(home.sealed(), ME.seal(&text.replacen(part, other, 1)).unwrap()).unwrap();
+            assert!(message(home.list()).contains("keeps no secrets"), "{part}");
         }
-        fs::write(&sealed, ME.seal(&text).unwrap()).unwrap();
-        assert!(home.open().list().is_ok());
+        fs::write(home.sealed(), ME.seal(&text).unwrap()).unwrap();
+        assert!(home.list().is_ok());
     }
 
     #[test]
-    fn some_folders_are_never_taken() {
+    fn a_folder_with_anything_else_is_not_taken() {
         let home = Home::new("wrong");
-        let own = home.own();
-        for wrong in [home.0.clone(), own.clone(), PathBuf::from("/"), home.0.join("nowhere"), home.folder().join("bank.env")] {
-            assert_eq!(check_folder(&wrong, &own).unwrap_err().kind, ErrorKind::Invalid, "{}", wrong.display());
+        for wrong in [home.0.clone(), PathBuf::from("/"), home.0.join("nowhere"), home.folder().join("bank.env"), home.own()] {
+            assert_eq!(find(&wrong, &file_id).err().unwrap().kind, ErrorKind::Invalid, "{}", wrong.display());
         }
-        assert!(message(check_folder(Path::new(r"\\server\share"), &own)).contains("on this computer"));
-        fs::create_dir_all(own.join("mine")).unwrap();
-        assert!(check_folder(&own.join("mine"), &own).is_ok());
-        // Everything in it would be closed to the assistant.
-        assert!(check_folder(&home.folder(), &own).is_ok());
+        assert!(message(find(Path::new(r"\\server\share"), &file_id)).contains("on this computer"));
         for other in ["letter.docx", ".env", "env"] {
             home.write(other, "");
-            assert!(message(check_folder(&home.folder(), &own)).contains(other), "{other}");
-            assert!(home.register().is_err());
+            assert!(message(home.find()).contains(other), "{other}");
             fs::remove_file(home.folder().join(other)).unwrap();
         }
+        // Windows puts these there by itself.
+        home.write("desktop.ini", "[x]");
+        home.write("Thumbs.db", "x");
+        assert_eq!(home.find().unwrap().names(), ["bank (password)"]);
         fs::create_dir_all(home.folder().join("old.env")).unwrap();
-        assert!(message(check_folder(&home.folder(), &own)).contains("old.env"));
+        assert!(message(home.find()).contains("old.env"));
     }
 
     #[test]
-    fn odd_files_say_what_is_wrong_and_nothing_of_what_is_in_them() {
+    fn one_file_that_is_wrong_is_named_and_nothing_is_kept() {
         let home = Home::new("odd");
-        home.register().unwrap();
-        home.write("bom.ENV", format!("\u{feff}password={VALUE}"));
-        home.write("empty.env", "");
-        home.write("large.env", "#".repeat(LARGEST_FILE + 1));
-        home.write("latin.env", b"password=caf\xe9moon");
-        home.write("wide.env", b"\xff\xfep\0=\0m\0");
-        home.write(".env", "password=hidden");
-        home.write("notes.txt", "password=hidden");
-        fs::create_dir_all(home.folder().join("folder.env")).unwrap();
-        let secrets = home.open();
-        assert_eq!(get(&secrets, "bom", "password").unwrap().1.text(), VALUE);
-        for (name, says) in [("empty", "empty"), ("large", "too large"), ("latin", "UTF-8"), ("wide", "UTF-8"), ("folder", "only files")] {
-            let error = message(get(&secrets, name, "password"));
-            assert!(error.contains(says) && !error.contains("moon"), "{name}: {error}");
-        }
-        let names: Vec<_> = secrets.list().unwrap().into_iter().map(|(name, fields)| (name, fields.is_ok())).collect();
-        let wanted =
-            [("bank", true), ("bom", true), ("empty", false), ("folder", false), ("large", false), ("latin", false), ("wide", false)];
-        assert_eq!(names, wanted.map(|(name, fits)| (name.to_owned(), fits)));
-        for name in ["", "..", "../mine/bank", "mine/bank", "bank.env", "bank\0"] {
-            assert!(message(get(&secrets, name, "password")).contains("There is no secret"), "{name:?}");
+        for (name, contents, says) in [
+            ("empty.env", Vec::new(), "It is empty."),
+            ("large.env", vec![b'#'; LARGEST_FILE + 1], "too large"),
+            ("latin.env", b"password=caf\xe9moon".to_vec(), "UTF-8"),
+            ("wide.env", b"\xff\xfep\0=\0m\0".to_vec(), "UTF-8"),
+            ("token.env", b"user=me\ntoken=moon light".to_vec(), "Line 2: token is no name"),
+            ("note.env", b"password=moon light #2".to_vec(), "Line 1: Put"),
+        ] {
+            home.write(name, contents);
+            let error = message(home.find());
+            assert!(error.contains(name) && error.contains(says) && error.contains("Nothing was changed"), "{name}: {error}");
+            assert!(!error.contains("moon"), "{error}");
+            fs::remove_file(home.folder().join(name)).unwrap();
         }
         // Only some disks tell these two apart.
-        home.write("BANK.env", "password=other");
-        if secrets.list().unwrap().len() > names.len() {
-            assert!(message(get(&secrets, "bank", "password")).contains("capitals"));
+        home.write("BANK.env", "password=another one");
+        if fs::read_dir(home.folder()).unwrap().count() == 2 {
+            assert!(message(home.find()).contains("capitals"));
         }
     }
 
@@ -857,214 +990,191 @@ mod tests {
     fn links_lead_nowhere() {
         use std::os::unix::fs::symlink;
         let home = Home::new("links");
-        home.register().unwrap();
         fs::write(home.0.join("outside"), "password=outside").unwrap();
         symlink(home.0.join("outside"), home.folder().join("out.env")).unwrap();
-        symlink(home.folder().join("bank.env"), home.folder().join("in.env")).unwrap();
-        let secrets = home.open();
-        for name in ["out", "in"] {
-            assert!(message(get(&secrets, name, "password")).contains("link"), "{name}");
-        }
-        // The folder itself becomes a link.
-        let elsewhere = home.0.join("elsewhere");
-        fs::rename(home.folder(), &elsewhere).unwrap();
-        symlink(&elsewhere, home.folder()).unwrap();
-        assert!(message(get(&secrets, "bank", "password")).contains("replaced by a link"));
-        assert!(message(get(&home.open(), "bank", "password")).contains("replaced by a link"));
+        assert!(message(home.find()).contains("out.env"));
+        fs::remove_file(home.folder().join("out.env")).unwrap();
+        // The owner is asked about the folder that it leads to.
+        let link = home.0.join("link");
+        symlink(home.folder(), &link).unwrap();
+        assert_eq!(find(&link, &file_id).unwrap().folder, fs::canonicalize(home.folder()).unwrap());
     }
 
     #[test]
-    fn where_a_secret_was_used_is_kept_and_belongs_to_its_folder() {
-        let home = Home::new("ties");
-        home.register().unwrap();
-        let secrets = home.open();
-        let (mail, bank, mail_app) = (named("mail"), page(&["bank.test"]), app(r"C:\Apps\mail.exe").unwrap());
-        let is_known = |secrets: &Secrets, name: &str| secrets.is_known(&named(name), Kind::Secret, &bank);
-        assert!(!is_known(&secrets, "bank"));
-        secrets.remember(&named("Bank"), Kind::Secret, bank.clone(), &ME).unwrap();
-        secrets.remember(&named("bank"), Kind::Secret, page(&["login.bank.test"]), &ME).unwrap();
-        secrets.remember(&named("bank"), Kind::Secret, mail_app.clone(), &ME).unwrap();
-        secrets.remember(&mail, Kind::Name, bank.clone(), &ME).unwrap();
-        for secrets in [secrets, home.open()] {
-            assert!(is_known(&secrets, "BANK") && !is_known(&secrets, "shop"));
-            assert_eq!(secrets.places(&named("bank"), Kind::Secret), [bank.clone(), mail_app.clone()]);
-            // Another kind, and another file under the same name.
-            assert!(secrets.is_known(&mail, Kind::Name, &bank) && !secrets.is_known(&mail, Kind::Secret, &bank));
-            assert!(secrets.is_known(&named("bank"), Kind::Name, &bank) && secrets.places(&mail, Kind::Secret).is_empty());
-            let other = Named { number: "2".into(), ..named("bank") };
-            assert!(!secrets.is_known(&other, Kind::Secret, &bank) && secrets.places(&other, Kind::Secret).is_empty());
+    fn only_the_files_that_were_read_are_deleted() {
+        let home = Home::new("delete");
+        for name in ["changed", "replaced", "gone"] {
+            home.write(&format!("{name}.env"), "password=another one");
         }
-        // Choosing the same folder again keeps it, and another one starts over.
-        home.register().unwrap();
-        assert!(is_known(&home.open(), "bank"));
-        let other = home.0.join("other");
-        fs::create_dir_all(&other).unwrap();
-        register(&other, &home.settings(), &home.own(), &ME).unwrap();
-        home.register().unwrap();
-        assert!(!is_known(&home.open(), "bank"));
+        home.write("desktop.ini", "x");
+        let originals = home.keep();
+        home.write("changed.env", "password=the newest one");
+        // The same text, but another file.
+        home.write("new.env", "password=another one");
+        fs::rename(home.folder().join("new.env"), home.folder().join("replaced.env")).unwrap();
+        fs::remove_file(home.folder().join("gone.env")).unwrap();
+        home.write("later.env", "password=another one");
+        let deleted: Vec<_> =
+            originals.iter().map(|file| (file.path.file_stem().unwrap().to_str().unwrap(), file.delete(&file_id))).collect();
+        assert_eq!(deleted, [("bank", true), ("changed", false), ("gone", false), ("replaced", false)]);
+        let mut left: Vec<_> = fs::read_dir(home.folder()).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+        left.sort();
+        assert_eq!(left, ["changed.env", "desktop.ini", "later.env", "replaced.env"]);
+        assert_eq!(home.value("bank", "password"), VALUE);
     }
 
     #[test]
-    fn a_yes_from_before_never_undoes_the_choice_of_another_folder() {
+    fn a_yes_from_before_never_undoes_what_the_owner_did_meanwhile() {
         let home = Home::new("chosen");
-        home.register().unwrap();
+        home.keep();
         let running = home.open();
-        let other = home.0.join("other");
-        fs::create_dir_all(&other).unwrap();
-        register(&other, &home.settings(), &home.own(), &ME).unwrap();
-        let remember = || running.remember(&named("bank"), Kind::Secret, page(&["bank.test"]), &ME);
+        let remember = || running.remember("bank", Kind::Secret, page(&["bank.test"]), &ME);
+        forget(&home.settings(), &ME).unwrap();
         assert!(remember().is_err());
-        assert_eq!(home.open().list().unwrap().len(), 0, "the other one is still chosen");
-        // Neither does it bring back what the owner took away.
-        fs::remove_file(file(&home.settings())).unwrap();
-        assert!(remember().is_err());
-        assert!(!file(&home.settings()).exists());
+        fs::remove_file(home.sealed()).unwrap();
+        assert!(remember().is_err() && !home.sealed().exists());
     }
 
     #[test]
     fn a_copy_from_before_brings_nothing_back() {
         let home = Home::new("kept-copy");
-        let kept = file(&home.settings());
-        home.register().unwrap();
-        home.open().remember(&named("bank"), Kind::Secret, page(&["bank.test"]), &ME).unwrap();
-        let (copy, chosen) = (fs::read(&kept).unwrap(), fs::read(home.settings()).unwrap());
-        let put_back = || {
-            fs::write(&kept, &copy).unwrap();
-            fs::write(home.settings(), &chosen).unwrap();
-            home.open().list()
-        };
-        assert!(put_back().is_ok(), "as long as nothing changed, it is the same file");
-
+        home.keep();
+        let copy = fs::read(home.sealed()).unwrap();
         forget(&home.settings(), &ME).unwrap();
-        assert!(put_back().is_err(), "the owner stopped it");
-
-        home.register().unwrap();
-        assert!(home.open().list().is_ok());
-        assert!(put_back().is_err(), "the owner chose again");
-
-        // The settings name no folder anymore, so the server forgets what was chosen before.
-        home.register().unwrap();
-        let (copy, named) = (fs::read(&kept).unwrap(), fs::read(home.settings()).unwrap());
-        let mut without = read_settings(&home.settings()).unwrap();
-        without.remove("secrets");
-        fs::write(home.settings(), serde_json::to_string(&without).unwrap()).unwrap();
-        assert!(home.open().list().is_err());
-        fs::write(&kept, &copy).unwrap();
-        fs::write(home.settings(), &named).unwrap();
-        assert!(home.open().list().is_err());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn only_the_folder_that_was_shown_is_used() {
-        let home = Home::new("shown");
-        let (link, before) = (home.0.join("link"), fs::read(home.settings()).unwrap());
-        std::os::unix::fs::symlink(home.folder(), &link).unwrap();
-        assert!(register(&link, &home.settings(), &home.own(), &ME).unwrap_err().message.contains("leads to"));
-        assert_eq!(fs::read(home.settings()).unwrap(), before);
-        register(&check_folder(&link, &home.own()).unwrap(), &home.settings(), &home.own(), &ME).unwrap();
-        assert!(home.open().list().is_ok());
-    }
-
-    #[test]
-    fn a_copy_under_the_same_name_is_another_secret() {
-        let home = Home::new("number");
-        home.register().unwrap();
-        let secrets = home.open();
-        let (first, _) = get(&secrets, "bank", "password").unwrap();
-        home.write("bank.env", "password=changed by its owner");
-        assert_eq!(get(&secrets, "BANK", "password").unwrap().0, first);
-        home.write("shop.env", "password=another one");
-        fs::rename(home.folder().join("shop.env"), home.folder().join("bank.env")).unwrap();
-        let (second, _) = get(&secrets, "bank", "password").unwrap();
-        assert!(second.name == first.name && second != first);
-    }
-
-    #[test]
-    fn new_and_changed_files_are_looked_at_once() {
-        let home = Home::new("look");
-        let look = |secrets: &Secrets| {
-            let mut found = Vec::new();
-            secrets.look(|value| found.push(value.to_owned()));
-            found
-        };
-        home.write("bank.env", format!("username=me\npassword={VALUE}\nEMAIL=me@example.com\npin=1234"));
-        assert!(look(&home.open()).is_empty(), "nobody chose the folder");
-        home.register().unwrap();
-        let secrets = home.open();
-        assert_eq!(look(&secrets), [VALUE, "1234"]);
-        assert!(look(&secrets).is_empty());
-        home.write("shop.env", "password=another one");
-        assert_eq!(look(&secrets), ["another one"]);
-        home.write("shop.env", "it is being written");
-        assert!(look(&secrets).is_empty());
-        home.write("shop.env", "password=the newest one");
-        assert_eq!(look(&secrets), ["the newest one"]);
+        assert!(home.list().is_err() && !are_kept(&home.settings(), &ME), "the owner stopped it");
+        home.write("bank.env", "password=the newest one");
+        home.keep();
+        assert_eq!(home.value("bank", "password"), "the newest one");
+        fs::write(home.sealed(), &copy).unwrap();
+        assert!(home.list().is_err());
     }
 
     #[test]
     fn what_was_not_written_as_a_whole_changes_nothing() {
         let home = Home::new("whole");
-        home.register().unwrap();
-        let secrets = home.open();
-        let remember = |place| secrets.remember(&named("bank"), Kind::Secret, place, &ME);
-        remember(page(&["bank.test"])).unwrap();
+        home.keep();
+        home.allow("bank", Kind::Secret, page(&["bank.test"])).unwrap();
         // Nothing can be written there.
         fs::create_dir_all(home.own().join("secrets.sealed.new")).unwrap();
-        assert!(remember(page(&["shop.test"])).is_err());
-        assert_eq!(home.open().places(&named("bank"), Kind::Secret), [page(&["bank.test"])]);
+        assert!(home.allow("bank", Kind::Secret, page(&["shop.test"])).is_err());
+        home.write("bank.env", "password=the newest one");
+        assert!(home.find().unwrap().keep(&home.settings(), &ME).is_err());
+        assert_eq!(home.places("bank", Kind::Secret), [page(&["bank.test"])]);
+        assert_eq!(home.value("bank", "password"), VALUE);
+    }
+
+    /// What it seals cannot be opened again.
+    struct Broken;
+    impl Seal for Broken {
+        fn seal(&self, _: &str) -> Result<Vec<u8>> {
+            Ok(b"x".to_vec())
+        }
+        fn open(&self, sealed: &[u8]) -> Option<String> {
+            ME.open(sealed)
+        }
+        fn user(&self) -> Result<String> {
+            ME.user()
+        }
+        fn number(&self, name: &str) -> Option<String> {
+            ME.number(name)
+        }
+        fn set_number(&self, name: &str, number: Option<&str>) -> Result<()> {
+            ME.set_number(name, number)
+        }
+    }
+
+    #[test]
+    fn nothing_may_be_deleted_before_it_was_read_back() {
+        let home = Home::new("back");
+        assert!(message(home.find().unwrap().keep(&home.settings(), &Broken)).contains("cannot be read back"));
+        // Nor may it take the place of what was kept until now.
+        home.keep();
+        home.write("bank.env", "password=the newest one");
+        assert!(message(home.find().unwrap().keep(&home.settings(), &Broken)).contains("cannot be read back"));
+        assert_eq!(home.value("bank", "password"), VALUE);
+    }
+
+    #[test]
+    fn what_cannot_be_opened_now_is_not_replaced() {
+        let home = Home::new("closed");
+        home.keep();
+        let sealed = fs::read(home.sealed()).unwrap();
+        fs::write(home.sealed(), &sealed[1..]).unwrap();
+        home.write("bank.env", "password=the newest one");
+        assert!(message(home.find().unwrap().keep(&home.settings(), &ME)).contains("--off"));
+        fs::write(home.sealed(), &sealed).unwrap();
+        assert_eq!(home.value("bank", "password"), VALUE);
+        // Nothing is lost where nothing is.
+        fs::remove_file(home.sealed()).unwrap();
+        home.keep();
+        assert_eq!(home.value("bank", "password"), "the newest one");
+    }
+
+    #[test]
+    fn the_owner_is_told_of_comments_because_they_are_not_kept() {
+        let home = Home::new("comments");
+        for (text, has_comments) in [
+            ("password=the#newest one", false),
+            ("password='the # newest one'", false),
+            ("# answer: blue\npassword=another one", true),
+            ("\u{feff}  # answer: blue\npassword=another one", true),
+            ("password='another one' # it's blue", true),
+            ("password='another # one'", false),
+        ] {
+            home.write("bank.env", text);
+            let originals = home.find().unwrap().originals;
+            assert_eq!(originals.iter().any(Original::has_comments), has_comments, "{text}");
+        }
     }
 
     #[test]
     fn a_damaged_or_foreign_file_counts_as_nothing() {
         let home = Home::new("damaged");
-        home.register().unwrap();
-        home.open().remember(&named("bank"), Kind::Secret, page(&["bank.test"]), &ME).unwrap();
-        let is_known = || home.open().is_known(&named("bank"), Kind::Secret, &page(&["bank.test"]));
-        let sealed = fs::read(file(&home.settings())).unwrap();
+        home.keep();
+        home.allow("bank", Kind::Secret, page(&["bank.test"])).unwrap();
+        let sealed = fs::read(home.sealed()).unwrap();
         let is_nothing = |what: &str| {
-            assert!(!is_known() && home.open().list().is_err(), "{what}");
+            assert!(home.places("bank", Kind::Secret).is_empty() && home.list().is_err(), "{what}");
         };
         for length in 0..sealed.len() {
-            fs::write(file(&home.settings()), &sealed[..length]).unwrap();
+            fs::write(home.sealed(), &sealed[..length]).unwrap();
             is_nothing(&format!("{length} bytes"));
         }
         for place in 0..sealed.len() {
             let mut changed = sealed.clone();
             changed[place] ^= 1;
-            fs::write(file(&home.settings()), changed).unwrap();
+            fs::write(home.sealed(), changed).unwrap();
             is_nothing(&format!("byte {place}"));
         }
-        fs::write(file(&home.settings()), &sealed).unwrap();
-        assert!(is_known());
-        assert!(Secrets::new(&home.config(), &PretendSeal("you")).list().is_err());
+        fs::write(home.sealed(), &sealed).unwrap();
+        assert!(home.list().is_ok());
+        assert!(home.open().list(&PretendSeal("you")).is_err());
         // The same user, but another Zerzura.
         let other = Home::new("damaged-other");
-        other.register().unwrap();
-        fs::copy(file(&other.settings()), file(&home.settings())).unwrap();
+        other.keep();
+        fs::copy(other.sealed(), home.sealed()).unwrap();
         is_nothing("a copy");
     }
 
     #[test]
-    fn the_yes_for_bypass_and_the_one_for_secrets_cannot_be_exchanged() {
+    fn the_yes_for_bypass_and_the_secrets_cannot_be_exchanged() {
         let home = Home::new("bypass");
-        home.register().unwrap();
-        let mut settings = read_settings(&home.settings()).unwrap();
-        settings.insert("mode".into(), "bypass".into());
-        fs::write(home.settings(), serde_json::to_string(&settings).unwrap()).unwrap();
+        home.keep();
+        fs::write(home.settings(), r#"{"mode":"bypass"}"#).unwrap();
         let read = || Choice::read(&home.settings(), &ME);
 
-        fs::copy(file(&home.settings()), consent::file(&home.settings())).unwrap();
+        fs::copy(home.sealed(), consent::file(&home.settings())).unwrap();
         assert_eq!(read(), Choice::Unapproved);
         fs::write(consent::file(&home.settings()), consent::sealed(&home.settings(), &ME).unwrap()).unwrap();
         assert_eq!(read(), Choice::Bypass);
-        fs::copy(consent::file(&home.settings()), file(&home.settings())).unwrap();
-        assert!(home.open().list().is_err());
+        fs::copy(consent::file(&home.settings()), home.sealed()).unwrap();
+        assert!(home.list().is_err());
 
         // Whatever else changes, the first word keeps them apart.
         let word = |sealed: &[u8]| ME.open(sealed).unwrap().lines().next().unwrap().to_owned();
-        home.register().unwrap();
-        assert_eq!(word(&fs::read(file(&home.settings())).unwrap()), "secrets");
+        forget(&home.settings(), &ME).unwrap();
+        home.keep();
+        assert_eq!(word(&fs::read(home.sealed()).unwrap()), "secrets");
         assert_ne!(word(&consent::sealed(&home.settings(), &ME).unwrap()), "secrets");
     }
 }

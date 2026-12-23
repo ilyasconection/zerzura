@@ -313,6 +313,9 @@ pub trait Clipboard {
 pub trait Apps {
     /// Starts it and returns the process, when the system says which one that is.
     fn launch(&self, launch: &Launch) -> Result<Option<u32>>;
+    /// When this program was started, in whatever units. Tells it from a later one that gets the same number. `None` when it is
+    /// gone, or the system does not tell.
+    fn started(&self, pid: u32) -> Option<u64>;
 }
 
 /// A folder every user has. The system may keep it somewhere else, such as in OneDrive.
@@ -454,8 +457,8 @@ pub enum Surroundings {
     Viewer(PathBuf),
     /// Web pages in a well-known browser with this full path, where its maker installs it: the address of the one the field
     /// is on, then of those it is a part of. An address nobody can tell is empty. A page may add addresses of its choice,
-    /// but it cannot leave out its own.
-    Pages { addresses: Vec<String>, program: PathBuf },
+    /// but it cannot leave out its own. `started_with` is what the browser was started with, when that can be told.
+    Pages { addresses: Vec<String>, program: PathBuf, started_with: Option<Vec<String>> },
 }
 
 /// What must be known of a field before a secret goes into it.

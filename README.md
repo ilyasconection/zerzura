@@ -37,6 +37,7 @@ can stop it at any time.
 | **Text in pictures** | Reads what is drawn on the screen and is not an element | A chart, a scan, a remote session |
 | **Recording** | Records one window as a video, with the clicks as data beside it | Make a tutorial |
 | **Questions** | Shows a question on your screen, or reads it aloud, and waits | "Two customers have this name. Which one?" |
+| **Passwords** | Fills in a password you keep in Zerzura, without showing it to the assistant | Sign in to a supplier portal |
 | **Stop** | A stop button on the screen and a keyboard shortcut | Take over at once |
 
 You switch all of it on or off in one place. Several assistants can use it: they take turns, so they do not get in each
@@ -145,6 +146,8 @@ Its files are in `%LOCALAPPDATA%\Zerzura`:
 |---|---|
 | `zerzura install` | Install, or replace the version that is there. A double click does the same |
 | `zerzura mode` | Choose between Safe and Bypass |
+| `zerzura secrets <folder>` | Keep the passwords in this folder. See [Passwords](#passwords) |
+| `zerzura secrets --off` | Delete all passwords that Zerzura keeps |
 | `zerzura uninstall` | Remove it |
 
 | Option of `install` | Meaning | Default |
@@ -160,8 +163,8 @@ What you do not give stays as it was.
 
 ### Uninstall
 
-Open Settings > Apps > Installed apps, find Zerzura and choose Uninstall. Your settings, key and log stay in
-`%LOCALAPPDATA%\Zerzura`. Delete that folder to remove them too.
+Open Settings > Apps > Installed apps, find Zerzura and choose Uninstall. This also deletes the passwords that Zerzura keeps.
+Your settings, key and log stay in `%LOCALAPPDATA%\Zerzura`. Delete that folder to remove them too.
 
 ## Connect a client
 
@@ -305,6 +308,7 @@ restart of Zerzura. Actions that were already done are not undone, and windows t
 | `record_start`, `record_stop` | Record one window |
 | `files_list`, `files_copy`, `files_to_clipboard` | Look at files, copy them, or put them on the clipboard |
 | `ask_user` | Ask you something on your screen |
+| `secret_list`, `fill_secret` | Name the passwords you keep, and fill one in without seeing it. Only there once you keep some |
 
 A click checks what is there first: if another window has come in between, nothing is clicked. Every action waits until the
 screen is calm, so the assistant needs no pauses.
@@ -333,6 +337,59 @@ typed is not in that file, but the video shows whatever the window shows: look a
 
 `ask_user` shows a question with two to four buttons and a field for another answer. It can also read the question aloud if a
 matching Windows voice is installed. A closed window or no answer does not count as a yes.
+
+### Passwords
+
+The assistant can sign in for you without seeing the password. You give your passwords to Zerzura once:
+
+1. Make a folder that holds nothing else, with one file for each account, such as `bank.env`:
+
+   ```
+   username=anna
+   password='the password itself'
+   ```
+
+   | Line starts with | What it is |
+   | --- | --- |
+   | `username`, `email`, `user`, `login`, `nama`, `pengguna` | A name. The assistant may read it |
+   | `password`, `pin`, `code`, `kode`, `sandi` | A secret. The assistant never sees it |
+
+   Any other word is refused. Put a value in single quotes when it has a space and then `#` in it.
+
+2. Run `zerzura secrets <folder>` and agree on the screen. Zerzura stops for that, so the assistant cannot answer for you.
+3. Zerzura then asks whether to delete the files. As long as they are there, the assistant can open them on the screen like
+   any other file. Copies somewhere else, such as in a backup or a synced folder, are up to you. Comments, which start with
+   `#`, are not kept: copy what you still need first.
+
+From then on, the assistant calls `fill_secret` with the name `bank`. At a new website or app, Zerzura shows you where the
+password would go and asks first. A page that only looks like the right one is another website, so it asks again.
+
+To change a password or add an account, run the same command with a folder that holds the new files. Accounts with the same
+name are replaced, and the rest stay. `zerzura secrets --off` deletes them all.
+
+**Keep your passwords somewhere else too, such as in a password manager.** Zerzura never shows them to you, and they are gone
+when you remove Zerzura. They are encrypted for your Windows account on this computer, so a copy of the file does not open
+anywhere else.
+
+In answers, the password shows as `[secret]`, and pictures cover the field. A window with a filled-in password cannot be
+recorded.
+
+| Works | Does not |
+| --- | --- |
+| Chrome, Edge and other well-known Chromium browsers, on pages with `https` | Firefox |
+| Windows apps with password fields | A browser that was started with unusual switches, such as `--ignore-certificate-errors`: close it and open it the usual way |
+| Secrets of 6 characters or more | Shorter ones, and those of only digits with fewer than 8, such as most PINs: they cannot be kept out of answers |
+| Fields that hide what you type | Fields that show it, as many do for a code: only a name goes in there |
+| A browser in its everyday state | A browser where the assistant opened the developer tools or ran a `javascript:` address, or may have, such as with a letter in an open menu: a script could wait there for the password. Close it completely first, with all its windows and its icon near the clock |
+
+What this does not stop:
+
+- A password that the page itself shows or sends somewhere else, or that a script reads which got there in a way that
+  Zerzura does not notice, such as a browser extension.
+- A false site behind a certificate warning that was clicked away. Read such a warning yourself.
+- A password that your browser fills in by itself. Zerzura covers only fields that it filled in.
+- In Bypass, a program that the assistant starts. It runs as you, so it can open what Zerzura keeps, and it can press the
+  buttons of a question.
 
 ## Security
 

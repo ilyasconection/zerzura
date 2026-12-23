@@ -13,7 +13,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use common::{Setup, wait_for};
 use serde_json::{Value, json};
-use zerzura_core::fake::{Desktop, Event, element, rect, window};
+use zerzura_core::fake::{Desktop, Event, element, file_id, rect, window};
 use zerzura_core::platform::{Element, ElementAction, ElementId, Role, UserFolder, Window, WindowId};
 use zerzura_core::presence::Answer;
 use zerzura_core::{Error, ErrorKind, secrets};
@@ -24,7 +24,7 @@ const PAGE: ElementId = ElementId(20);
 const FIELD: ElementId = ElementId(21);
 const SITE: &str = "https://login.example.com/start?next=1#top";
 
-/// A page with a password field in the browser, and a folder with secrets the owner chose.
+/// A page with a password field in the browser, and secrets the owner gave to Zerzura from a folder.
 struct Home {
     setup: Setup,
     folder: PathBuf,
@@ -48,13 +48,15 @@ impl Home {
         let name = setup.dir.file_name().unwrap().to_string_lossy().replace("test", "secrets");
         let folder = setup.dir.with_file_name(name);
         fs::create_dir_all(&folder).unwrap();
-        fs::write(folder.join("Bank.env"), format!("username=me@example.com\npassword='{VALUE}'\npin=1234\ncode=12\n")).unwrap();
+        fs::write(folder.join("Bank.env"), format!("username=me@example.com\npassword='{VALUE}'\npin=12345678\n")).unwrap();
         fs::write(folder.join("shop.env"), "password=another one\n").unwrap();
-        secrets::register(&folder, &setup.dir.join("config.json"), &setup.dir, &*setup.desktop).unwrap();
         let mut home = Self { setup, folder, session: String::new() };
-        home.restart();
+        home.keep();
         fs::create_dir_all(home.videos()).unwrap();
-        home.change(|d| d.user_folders = vec![(UserFolder::Videos, home.videos())]);
+        home.change(|d| {
+            d.user_folders = vec![(UserFolder::Videos, home.videos())];
+            d.started_with = Some(Vec::new());
+        });
         home.page(SITE);
         let mut field = element(FIELD.0, Role::TextField, "Password", rect(520, 100, 200, 20));
         (field.states.password, field.native_id) = (true, "pass".into());
@@ -65,6 +67,13 @@ impl Home {
 
     fn videos(&self) -> PathBuf {
         self.folder.with_extension("videos")
+    }
+
+    /// The owner gives what is in the folder to Zerzura, which starts anew after that.
+    fn keep(&mut self) {
+        let found = secrets::find(&self.folder, &file_id).unwrap();
+        found.keep(&self.setup.dir.join("config.json"), &*self.setup.desktop).unwrap();
+        self.restart();
     }
 
     fn restart(&mut self) {
@@ -107,9 +116,10 @@ impl Home {
         assert!(!self.setup.desktop.events().iter().any(touched), "{:?}", self.setup.desktop.events());
     }
 
-    /// What is remembered, as it is on the disk.
+    /// Where the owner allowed the secrets, as it is on the disk.
     fn kept(&self) -> String {
-        String::from_utf8_lossy(&fs::read(secrets::file(&self.setup.dir.join("config.json"))).unwrap()).into_owned()
+        let sealed = fs::read(secrets::file(&self.setup.dir.join("config.json"))).unwrap();
+        String::from_utf8_lossy(&sealed).split_once("\"ties\":").unwrap().1.to_owned()
     }
 
     fn value(&self) -> String {
@@ -140,6 +150,16 @@ impl Home {
             waiting.join().unwrap()
         })
     }
+}
+
+fn with_value(mut element: Element, value: &str) -> Element {
+    element.value = value.into();
+    element
+}
+
+/// The browser was closed and opened again.
+fn another_run(home: &Home) {
+    home.change(|d| d.windows.iter_mut().filter(|w| w.id == WindowId(2)).for_each(|w| w.pid += 1000));
 }
 
 fn bypass() -> Home {
@@ -408,6 +428,8 @@ fn a_yes_for_the_user_name_is_none_for_the_password() {
     assert_eq!(home.setup.user.questions().len(), 1);
 
     home.change(|d| d.events.clear());
+    assert!(home.refused(home.args("password", "Password")).contains("a script was run"));
+    another_run(&home);
     home.setup.user.answer(Answer::Closed);
     home.refused(home.args("password", "Password"));
     let asked = home.setup.user.questions().pop().unwrap().text;
@@ -449,18 +471,27 @@ fn an_app_that_shows_a_page_of_the_site_is_asked_about_every_time_and_named() {
 }
 
 #[test]
-fn another_file_under_the_same_name_is_asked_about() {
+fn a_new_value_goes_where_the_old_one_was_allowed() {
+    let mut home = bypass();
+    home.first();
+    fs::write(home.folder.join("Bank.env"), "password=the newest one\n").unwrap();
+    home.keep();
+    assert!(!home.fill().is_error);
+    assert_eq!(home.value(), "the newest one");
+    assert!(home.setup.user.questions().len() == 1);
+}
+
+#[test]
+fn a_browser_that_was_started_with_odd_switches_gets_nothing() {
     let home = bypass();
     home.first();
-    fs::write(home.folder.join("new.env"), "password=another one\n").unwrap();
-    fs::rename(home.folder.join("new.env"), home.folder.join("Bank.env")).unwrap();
-    home.setup.user.answer(Answer::Closed);
-    home.refused(home.args("password", "Password"));
-    // Neither can it be replaced while the question is open.
-    fs::write(home.folder.join("newer.env"), "password=the newest one\n").unwrap();
-    let (from, to) = (home.folder.join("newer.env"), home.folder.join("Bank.env"));
-    let error = home.meanwhile(|_| fs::rename(from, to).unwrap());
-    assert!(error.contains("replaced meanwhile") && error.contains("Nothing was filled in"), "{error}");
+    for args in [None, Some("--host-resolver-rules=MAP * 127.0.0.1"), Some("--ignore-certificate-errors"), Some("--type=renderer")] {
+        home.change(|d| d.started_with = args.map(|arg| vec!["--new-window".into(), arg.into()]));
+        let error = home.refused(home.args("password", "Password"));
+        assert!(error.starts_with("DENIED") && error.contains("browser was started"), "{error}");
+    }
+    home.change(|d| d.started_with = Some(vec!["--profile-directory=Default".into()]));
+    assert!(!home.fill().is_error);
 }
 
 #[test]
@@ -685,21 +716,20 @@ fn what_was_filled_in_is_in_no_answer_wherever_it_shows_up() {
 }
 
 #[test]
-fn what_is_in_the_files_is_hidden_from_the_start() {
-    let home = bypass();
-    let shown = |text: &str| {
+fn what_is_kept_is_hidden_from_the_start() {
+    let mut home = bypass();
+    let shown = |home: &Home, text: &str| {
         home.change(|d| d.clipboard = Some(text.into()));
         home.setup.done(&home.session, "desktop_clipboard", json!({ "action": "get" })).text
     };
     // Another program put the whole file there, and nothing was filled in so far.
     let file = fs::read_to_string(home.folder.join("Bank.env")).unwrap() + &fs::read_to_string(home.folder.join("shop.env")).unwrap();
-    let told = shown(&file);
-    assert!(told.contains("username=me@example.com\n") && told.matches("[secret]").count() == 2, "{told}");
-    assert!(shown("the newest one").contains("newest"));
+    let told = shown(&home, &file);
+    assert!(told.contains("username=me@example.com\n") && told.matches("[secret]").count() == 3, "{told}");
+    assert!(shown(&home, "the newest one").contains("newest"));
     fs::write(home.folder.join("shop.env"), "password=the newest one\n").unwrap();
-    assert_eq!(shown("the newest one"), "[secret]");
-    fs::write(home.folder.join("mail.env"), "password=and one more\n").unwrap();
-    assert_eq!(shown("and one more; the newest one; another one"), "[secret]; [secret]; [secret]");
+    home.keep();
+    assert_eq!(shown(&home, "the newest one"), "[secret]");
 }
 
 #[test]
@@ -830,6 +860,269 @@ fn nothing_but_the_page_can_be_used_until_the_form_is_gone() {
     home.change(|d| d.elements.retain(|(_, e)| e.id != FIELD));
     home.setup.done(&home.session, "desktop_click", json!({ "ref_id": find("Browser menu") }));
     home.setup.done(&home.session, "desktop_type", json!({ "text": "example.com", "ref_id": find("Address") }));
+}
+
+#[test]
+fn nothing_is_filled_in_where_a_script_may_wait_for_it() {
+    const MENU: &str = "the menu has the focus";
+    const HIDDEN: &str = "the menu does not tell that it is open";
+    let steps = [
+        ("desktop_press", json!({ "window_id": 2, "combo": "f12" }), ""),
+        ("desktop_press", json!({ "window_id": 2, "combo": "ctrl+shift+j" }), ""),
+        ("desktop_type", json!({ "text": "javascript:alert(1)" }), ""),
+        ("desktop_set_value", json!({ "value": " Java\tScript:alert(1)" }), ""),
+        // Put together from parts.
+        ("desktop_press", json!({ "window_id": 2, "combo": "enter" }), "javascript:alert(1)"),
+        ("desktop_press", json!({ "combo": "enter" }), "javascript:alert(1)"),
+        // The list below the address, and the menu of the page.
+        ("desktop_click", json!({ "x": 870, "y": 40 }), "javascript:alert(1)"),
+        ("desktop_click", json!({ "x": 560, "y": 15, "window_id": 2 }), ""),
+        ("desktop_click", json!({ "x": 560, "y": 15, "window_id": 2, "button": "right" }), ""),
+        ("desktop_press", json!({ "window_id": 2, "combo": "enter" }), MENU),
+        ("desktop_press", json!({ "window_id": 2, "combo": "space" }), MENU),
+        ("desktop_press", json!({ "window_id": 2, "combo": "n" }), MENU),
+        ("desktop_type", json!({ "text": "n" }), MENU),
+        ("desktop_press", json!({ "window_id": 2, "combo": "n" }), HIDDEN),
+        ("desktop_press", json!({ "window_id": 2, "combo": "enter" }), HIDDEN),
+        ("desktop_type", json!({ "text": "n" }), HIDDEN),
+        // To the bookmarks.
+        ("desktop_drag", json!({ "from": { "x": 570, "y": 170 }, "to": { "x": 700, "y": 40 } }), ""),
+    ];
+    for (tool, mut args, before) in steps {
+        let mut home = bypass();
+        page_with_more(&home);
+        let address = home.change(|d| {
+            d.windows.iter_mut().for_each(|w| w.focused = w.id == WindowId(2));
+            d.windows.iter_mut().filter(|w| w.id == WindowId(2)).for_each(|w| w.app = "chrome.exe".into());
+            let (_, address) = d.elements.iter_mut().find(|(_, e)| e.name == "Address").unwrap();
+            address.value = if [MENU, HIDDEN].contains(&before) { "" } else { before }.into();
+            address.id.0
+        });
+        // What the user does with a menu does not lie on the page.
+        home.setup.add(2, element(30, Role::MenuItem, "Inspect  Ctrl+Shift+I", rect(510, 5, 100, 20)));
+        home.focus(if before == MENU { 30 } else { address });
+        if ![MENU, HIDDEN].contains(&before) && ["desktop_set_value", "desktop_type"].contains(&tool) {
+            args["ref_id"] = json!(home.setup.find(&home.session, 2, "Address"));
+        }
+        if before == HIDDEN {
+            home.focus(22);
+            home.setup.done(&home.session, "desktop_click", json!({ "x": 530, "y": 80, "window_id": 2, "button": "right" }));
+            home.setup.done(&home.session, "desktop_press", json!({ "window_id": 2, "combo": "down" }));
+        }
+        home.setup.done(&home.session, tool, args.clone());
+        home.change(|d| d.events.clear());
+        let is_refused = |home: &Home| {
+            let error = home.refused(home.args("password", "Password"));
+            assert!(error.contains("a script was run"), "{tool} {args}: {error}");
+            assert!(home.setup.user.questions().is_empty(), "{tool} {args}");
+        };
+        is_refused(&home);
+        home.restart();
+        is_refused(&home);
+        // The name is no secret.
+        home.setup.user.answer(allow());
+        home.setup.done(&home.session, "fill_secret", home.args("username", "User"));
+        // Another run of the browser has nothing of it.
+        another_run(&home);
+        home.first();
+    }
+}
+
+#[test]
+fn a_word_on_a_page_is_no_script() {
+    let home = bypass();
+    page_with_more(&home);
+    home.change(|d| d.windows.iter_mut().filter(|w| w.id == WindowId(2)).for_each(|w| w.app = "chrome.exe".into()));
+    // Pages have menus of their own.
+    home.setup.add(2, element(40, Role::MenuItem, "Periksa", rect(520, 190, 100, 20)));
+    home.focus(40);
+    home.setup.done(&home.session, "desktop_press", json!({ "window_id": 2, "combo": "p" }));
+    home.setup.done(&home.session, "desktop_press", json!({ "window_id": 2, "combo": "enter" }));
+    home.setup.done(&home.session, "desktop_click", json!({ "x": 570, "y": 200, "window_id": 2 }));
+    // This one belongs to another program.
+    home.setup.add(1, with_value(element(41, Role::TextField, "Note", rect(10, 200, 100, 20)), "javascript:alert(1)"));
+    home.focus(41);
+    home.change(|d| d.windows.iter_mut().for_each(|w| w.focused = w.id == WindowId(1)));
+    home.setup.done(&home.session, "desktop_click", json!({ "ref_id": home.setup.find(&home.session, 2, "Remember me") }));
+    home.focus(22);
+    let find = |name: &str| home.setup.find(&home.session, 2, name);
+    home.setup.done(&home.session, "desktop_type", json!({ "text": "JavaScript: The Good Parts", "ref_id": find("User") }));
+    home.setup.done(&home.session, "desktop_press", json!({ "window_id": 2, "combo": "enter" }));
+    home.setup.done(&home.session, "desktop_click", json!({ "ref_id": find("Remember me") }));
+    home.first();
+}
+
+/// Steps in a browser. Neither its page nor its menus tell that a menu is open.
+fn in_a_menu(home: &Home, steps: &[&str]) {
+    page_with_more(home);
+    home.change(|d| d.windows.iter_mut().for_each(|w| w.focused = w.id == WindowId(2)));
+    home.change(|d| d.windows.iter_mut().filter(|w| w.id == WindowId(2)).for_each(|w| w.app = "chrome.exe".into()));
+    let mut more = element(50, Role::Button, "More", rect(860, 5, 30, 20));
+    more.states.expanded = Some(false);
+    home.setup.add(2, more);
+    home.setup.add(2, element(51, Role::MenuItem, "Copy", rect(520, 190, 100, 20)));
+    home.focus(22);
+    for step in steps {
+        match *step {
+            "right" => home.setup.done(&home.session, "desktop_click", json!({ "x": 530, "y": 80, "window_id": 2, "button": "right" })),
+            "left" => home.setup.done(&home.session, "desktop_click", json!({ "x": 530, "y": 80, "window_id": 2 })),
+            "more" => home.setup.done(&home.session, "desktop_click", json!({ "x": 870, "y": 15, "window_id": 2 })),
+            "act" => {
+                let remember = home.setup.find(&home.session, 2, "Remember me");
+                home.setup.done(&home.session, "desktop_act", json!({ "ref_id": remember, "action": "focus" }));
+                home.focus(22);
+                continue;
+            }
+            "more is open" => {
+                let open = |e: &mut Element| e.states.expanded = Some(true);
+                home.change(|d| d.elements.iter_mut().filter(|(_, e)| e.id.0 == 50).for_each(|(_, e)| open(e)));
+                continue;
+            }
+            "to more" | "to the page" | "menu of the page" => {
+                home.focus([50, 22, 51][["to more", "to the page", "menu of the page"].iter().position(|name| name == step).unwrap()]);
+                continue;
+            }
+            "into it" => home.setup.done(&home.session, "desktop_press", json!({ "window_id": 2, "combo": "right" })),
+            "text" => home.setup.done(&home.session, "desktop_type", json!({ "text": "n" })),
+            keys => home.setup.done(&home.session, "desktop_press", json!({ "window_id": 2, "combo": keys })),
+        };
+    }
+    home.change(|d| d.events.clear());
+}
+
+#[test]
+fn a_menu_that_does_not_tell_is_open_until_it_surely_is_not() {
+    let open: [&[&str]; 14] = [
+        &["to more", "up", "to the page", "n"],
+        &["right", "into it", "to more", "down", "escape", "to the page", "n"],
+        &["to more", "space", "to the page", "n"],
+        &["to more", "down", "to the page", "text"],
+        &["right", "right", "n"],
+        &["right", "end", "enter"],
+        &["right", "home", "up", "n"],
+        &["right", "act", "n"],
+        &["right", "tab", "text"],
+        &["more", "n"],
+        &["alt+f", "down", "space"],
+        &["shift+f10", "into it", "escape", "n"],
+        // A page can claim that its own menu has the focus.
+        &["right", "menu of the page", "n"],
+        &["left", "right", "left", "more", "text"],
+    ];
+    for steps in open {
+        let home = bypass();
+        in_a_menu(&home, steps);
+        assert!(home.refused(home.args("password", "Password")).contains("a script was run"), "{steps:?}");
+    }
+    let closed: [&[&str]; 8] = [
+        &["right", "right", "escape", "n"],
+        &["more", "more is open", "more", "text"],
+        &["n", "enter", "text"],
+        &["right", "left", "n", "enter", "text"],
+        &["right", "escape", "n"],
+        &["more", "left", "text"],
+        &["shift+f10", "into it", "escape", "escape", "n"],
+        &["right", "menu of the page", "down", "enter", "left", "text"],
+    ];
+    for steps in closed {
+        let home = bypass();
+        in_a_menu(&home, steps);
+        home.setup.user.answer(allow());
+        let called = home.fill();
+        assert!(!called.is_error, "{steps:?}: {}", called.text);
+    }
+}
+
+#[test]
+fn a_script_from_before_the_first_secret_counts_too() {
+    let mut home = bypass();
+    let settings = home.setup.dir.join("config.json");
+    secrets::forget(&settings, &*home.setup.desktop).unwrap();
+    fs::remove_file(secrets::file(&settings)).unwrap();
+    home.restart();
+    home.setup.done(&home.session, "desktop_press", json!({ "window_id": 2, "combo": "f12" }));
+    home.change(|d| d.events.clear());
+    home.keep();
+    assert!(home.refused(home.args("password", "Password")).contains("a script was run"));
+    another_run(&home);
+    home.first();
+}
+
+#[test]
+fn nothing_is_filled_in_while_the_tools_of_the_browser_are_open() {
+    let home = bypass();
+    home.change(|d| {
+        let browser = d.windows.iter().find(|w| w.id == WindowId(2)).unwrap().clone();
+        d.windows.push(Window { id: WindowId(5), title: "DevTools - example.com/".into(), focused: false, ..browser });
+    });
+    assert!(home.refused(home.args("password", "Password")).contains("a script was run"));
+    home.change(|d| d.windows.retain(|w| w.id != WindowId(5)));
+    home.first();
+}
+
+/// The form was moved meanwhile, and its field has no name of its own.
+#[test]
+fn a_filled_field_is_found_again_wherever_it_is() {
+    let mut home = bypass();
+    home.change(|d| {
+        d.frames = vec![200];
+        d.elements.iter_mut().filter(|(_, e)| e.id == FIELD).for_each(|(_, e)| e.native_id.clear());
+    });
+    home.first();
+    let pid = home.change(|d| {
+        d.elements.iter_mut().filter(|(_, e)| e.id == FIELD).for_each(|(_, e)| e.bounds = rect(520, 160, 200, 20));
+        d.windows.iter().find(|w| w.id == WindowId(2)).unwrap().pid
+    });
+    // It is on another virtual desktop while Zerzura starts.
+    let window = home.change(|d| {
+        d.hidden = vec![pid];
+        d.windows.remove(d.windows.iter().position(|w| w.id == WindowId(2)).unwrap())
+    });
+    home.restart();
+    home.change(|d| (d.windows.push(window), d.hidden.clear()));
+    let look = || home.setup.done(&home.session, "desktop_screenshot", json!({ "window_id": 2 })).pictures.remove(0);
+    assert_eq!(black(&look()), Some([18, 158, 222, 182]));
+}
+
+#[test]
+fn what_is_filled_in_stays_hidden_when_the_owner_stops_it() {
+    let mut home = bypass();
+    home.change(|d| d.frames = vec![200]);
+    home.first();
+    secrets::forget(&home.setup.dir.join("config.json"), &*home.setup.desktop).unwrap();
+    home.restart();
+    home.change(|d| d.elements.iter_mut().filter(|(_, e)| e.id == FIELD).for_each(|(_, e)| e.states.password = false));
+    let told = home.setup.done(&home.session, "desktop_find", json!({ "window_id": 2, "role": "textfield" })).text;
+    assert!(told.contains("Password") && !told.contains(VALUE), "{told}");
+}
+
+#[test]
+fn a_filled_field_stays_covered_after_a_restart() {
+    let mut home = bypass();
+    home.change(|d| d.frames = vec![200]);
+    page_with_more(&home);
+    home.first();
+    home.restart();
+    let look = |home: &Home| home.setup.done(&home.session, "desktop_screenshot", json!({ "window_id": 2 })).pictures.remove(0);
+    // The page shows it when its button is pressed, and a letter of it was taken away.
+    home.change(|d| {
+        for (_, e) in d.elements.iter_mut().filter(|(_, e)| e.id == FIELD) {
+            e.states.password = false;
+            e.value.pop();
+        }
+    });
+    let refused = home.setup.refused(&home.session, "desktop_press", json!({ "window_id": 2, "combo": "f12" }));
+    assert!(refused.contains("Nothing was done"), "{refused}");
+    assert_eq!(black(&look(&home)), Some([18, 98, 222, 122]));
+    let told = home.setup.done(&home.session, "desktop_find", json!({ "window_id": 2, "role": "textfield" })).text;
+    assert!(!told.contains(&VALUE[..VALUE.len() - 1]), "{told}");
+    assert!(home.setup.call(&home.session, "record_start", json!({ "window_id": 2, "name": "a" })).is_error);
+    let written = fs::read_to_string(home.setup.dir.join("filled.json")).unwrap();
+    assert!(written.contains("pass") && !written.contains(&VALUE[..VALUE.len() - 1]), "{written}");
+    // Once the window is gone, nothing of it is left.
+    another_run(&home);
+    home.restart();
+    assert_eq!(black(&look(&home)), None);
 }
 
 #[test]
@@ -975,17 +1268,15 @@ fn a_video_that_starts_while_the_user_answers_gets_nothing() {
 }
 
 #[test]
-fn the_folder_is_closed_to_all_tools() {
+fn what_zerzura_keeps_is_closed_to_all_tools() {
     let home = bypass();
-    let file = home.folder.join("Bank.env");
-    let (file, folder) = (file.display().to_string(), home.folder.display().to_string());
+    let file = secrets::file(&home.setup.dir.join("config.json"));
+    let file = file.display().to_string();
     for (tool, args) in [
-        ("files_list", json!({ "path": folder })),
         ("files_list", json!({ "path": file })),
         ("files_copy", json!({ "from": [file], "to": home.setup.dir.parent().unwrap() })),
         ("files_to_clipboard", json!({ "paths": [file] })),
         ("desktop_launch", json!({ "app": file })),
-        ("desktop_launch", json!({ "app": folder })),
         ("desktop_launch", json!({ "app": "editor.exe", "args": [file] })),
     ] {
         let error = home.setup.refused(&home.session, tool, args.clone());
@@ -997,28 +1288,26 @@ fn the_folder_is_closed_to_all_tools() {
 #[test]
 fn the_names_are_told_and_nothing_else() {
     let mut home = bypass();
-    fs::write(home.folder.join("bad.env"), "just my moonlight\n").unwrap();
-    fs::write(home.folder.join("notes.txt"), "password=moonlight").unwrap();
+    // Nothing is read from there anymore.
+    fs::remove_dir_all(&home.folder).unwrap();
     let list = home.setup.done(&home.session, "secret_list", json!({})).text;
-    assert_eq!(list, "\"Bank\": username, password, pin, code\n\"bad\" cannot be used. Line 1: It has no =.\n\"shop\": password");
+    assert_eq!(list, "\"Bank\": username, password, pin\n\"shop\": password");
     for (name, field, says) in [
-        ("nope", "password", "There is no secret \"nope\". There is: \"Bank\", \"bad\", \"shop\"."),
+        ("nope", "password", "There is no secret \"nope\". There is: \"Bank\", \"shop\"."),
         ("../bank", "password", "There is no secret"),
         ("bank.env", "password", "There is no secret"),
-        ("bank", "token", "has no \"token\". It has: \"username\", \"password\", \"pin\", \"code\"."),
-        ("bad", "password", "Line 1: It has no =."),
-        ("bank", "code", "too short"),
+        ("bank", "token", "has no \"token\". It has: \"username\", \"password\", \"pin\"."),
+        ("shop", "username", "has no \"username\". It has: \"password\"."),
     ] {
         home.setup.user.answer(allow());
         let args = json!({ "name": name, "field": field, "ref_id": home.setup.find(&home.session, 2, "Password") });
         let error = home.refused(args);
-        assert!(error.contains(says) && !error.contains("moonlight"), "{name}: {error}");
+        assert!(error.contains(says) && error.contains("Nothing was filled in"), "{name}: {error}");
     }
-    // The word in the settings alone opens no folder, but keeps it closed.
+    assert!(!home.fill().is_error);
     fs::remove_file(secrets::file(&home.setup.dir.join("config.json"))).unwrap();
     home.restart();
     assert!(home.setup.refused(&home.session, "secret_list", json!({})).contains("Unknown tool"));
-    assert!(home.setup.refused(&home.session, "files_list", json!({ "path": home.folder })).starts_with("DENIED"));
 }
 
 #[test]
@@ -1033,6 +1322,8 @@ fn a_recipe_keeps_the_name_and_fills_in_the_value() {
     home.change(|d| d.elements.iter_mut().for_each(|(_, e)| e.value = if e.id == PAGE { SITE.into() } else { String::new() }));
     home.setup.done(&home.session, "recipe_run", json!({ "name": "sign-in" }));
     assert_eq!(home.value(), VALUE);
+    // The seal of these tests hides nothing.
+    fs::remove_file(secrets::file(&home.setup.dir.join("config.json"))).unwrap();
     let kept = everything_in(&home.setup.dir);
     assert!(kept.contains("sign-in") && !kept.contains("Tr0ub"), "{kept}");
 }

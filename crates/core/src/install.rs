@@ -20,13 +20,11 @@ use serde_json::{Map, Value};
 use crate::config::Token;
 use crate::consent::{self, Seal};
 use crate::mode::Mode;
+use crate::platform::FileId;
 use crate::strings::Strings;
 use crate::{Error, ErrorKind, Result, files, secrets, update};
 
 pub const PROGRAM: &str = "zerzura.exe";
-
-/// The name of the folder with the secrets in the settings.
-const SECRETS: &str = "secrets";
 
 /// How long the user has to answer a [`Pick`].
 pub const TIME_TO_PICK: Duration = Duration::from_secs(300);
@@ -75,10 +73,6 @@ impl Setup {
     }
     pub fn settings(&self) -> PathBuf {
         self.root.join("config.json")
-    }
-    /// Where the server keeps what it writes down by itself, by the same rule as [`crate::config::Config`].
-    fn data_dir(&self, settings: &Settings) -> PathBuf {
-        text(settings, "dataDir").filter(|folder| !folder.is_empty()).map_or_else(|| self.root.clone(), PathBuf::from)
     }
     /// Where an update waits, out of reach of everybody else, until it has installed itself.
     pub fn update(&self) -> PathBuf {
@@ -238,6 +232,8 @@ pub trait System: Seal {
     /// The whole contents or none of them, also when the power fails. Makes the folder when it is missing.
     fn write(&self, file: &Path, contents: &[u8]) -> io::Result<()>;
     fn exists(&self, path: &Path) -> bool;
+    /// Tells one file from all others, whatever it is called.
+    fn file_id(&self, path: &Path) -> io::Result<FileId>;
     /// Moves a file, and in the same step replaces the one that is there.
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()>;
     /// A file, or a folder with everything in it. Fine when there is none.
@@ -332,15 +328,16 @@ pub fn change_mode(system: &dyn System, setup: &Setup) -> Result<Changed<Mode>> 
     })
 }
 
-/// Asks the user whether the assistant may use the secrets in this folder from now on, or none anymore.
-pub fn choose_secrets(system: &dyn System, setup: &Setup, folder: Option<&Path>) -> Result<Changed<()>> {
+/// Asks the user whether Zerzura may keep the secrets in this folder from now on, or none anymore. Returns the files that
+/// should have been deleted afterwards, but are still there.
+pub fn choose_secrets(system: &dyn System, setup: &Setup, folder: Option<&Path>) -> Result<Changed<Vec<PathBuf>>> {
     let work = Work { system, setup };
     work.must_be_installed()?;
     // What is wrong with the folder is told before anything stops.
     if let Some(folder) = folder {
-        secrets::check_folder(folder, &setup.data_dir(&work.settings()?))?;
+        secrets::find(folder, &|path| system.file_id(path))?;
     }
-    work.change(|work, settings| work.choose_secrets(settings, folder))
+    work.change(|work, settings| work.choose_secrets(&settings, folder))
 }
 
 /// Whether an installation broke off, and whether there is a version to go back to.
@@ -444,11 +441,11 @@ impl Work<'_> {
         self.remove(&consent::file(&settings))
     }
 
-    /// The same way. The folder in the settings is worth nothing then, but it stays closed.
+    /// The same way.
     fn forget_secrets(&self) -> Result<()> {
         let settings = self.setup.settings();
         secrets::forget(&settings, self.system)?;
-        self.remove(&secrets::file(&settings))
+        self.remove(&secrets::new_file(&settings)).and(self.remove(&secrets::file(&settings)))
     }
 
     /// The task is made anew each time, for this user and with their usual rights.
@@ -674,33 +671,38 @@ impl Work<'_> {
         self.write(&consent::file(&file), &consent::sealed(&file, self.system)?)
     }
 
-    fn choose_secrets(&self, mut settings: Settings, folder: Option<&Path>) -> Result<Option<()>> {
-        let strings = Strings::of(text(&settings, "language").unwrap_or_default());
-        let data_dir = self.setup.data_dir(&settings);
-        // Nobody can put another file there while the user reads, because it is looked at once more afterwards.
-        let folder = folder.map(|folder| secrets::check_folder(folder, &data_dir)).transpose()?;
-        if folder.is_none() && text(&settings, SECRETS).is_none() {
-            // The settings may have been changed since the owner chose one.
-            self.forget_secrets()?;
-            return Err(Error::new(ErrorKind::NotFound, "Zerzura uses no secrets."));
-        }
-        let shown = folder.as_deref().map(|folder| folder.display().to_string());
-        let shown = shown.as_deref().or(text(&settings, SECRETS)).unwrap_or_default();
-        let which = Pick {
-            title: if folder.is_some() { strings.use_secrets } else { strings.stop_secrets },
-            text: strings.about_secrets(shown, folder.is_some()),
-            choices: vec![(strings.no, ""), (strings.yes, "")],
-            warning: true,
+    fn choose_secrets(&self, settings: &Settings, folder: Option<&Path>) -> Result<Option<Vec<PathBuf>>> {
+        let strings = Strings::of(text(settings, "language").unwrap_or_default());
+        let file = self.setup.settings();
+        // The first answer changes nothing, so Enter alone does not either.
+        let ask = |title, text, [no, yes]: [&'static str; 2]| {
+            let choices = vec![(no, ""), (yes, "")];
+            self.system.pick(&Pick { title, text, choices, warning: true }) == Some(1)
         };
-        if self.system.pick(&which) != Some(1) {
+        let Some(folder) = folder else {
+            if !secrets::are_kept(&file, self.system) {
+                // One that is damaged, or a copy from before.
+                self.forget_secrets()?;
+                return Err(Error::new(ErrorKind::NotFound, "Zerzura keeps no secrets."));
+            }
+            let yes = ask(strings.stop_secrets, strings.about_stop_secrets.into(), [strings.no, strings.yes]);
+            return yes.then(|| self.forget_secrets().map(|()| Vec::new())).transpose();
+        };
+        // What the user says yes to is what was read here, whatever happens to the files meanwhile.
+        let id_of = |path: &Path| self.system.file_id(path);
+        let found = secrets::find(folder, &id_of)?;
+        let about = strings.about_secrets(&found.folder.display().to_string(), &found.names());
+        if !ask(strings.keep_secrets, about, [strings.no, strings.yes]) {
             return Ok(None);
         }
-        if let Some(folder) = folder {
-            return secrets::register(&folder, &self.setup.settings(), &data_dir, self.system).map(Some);
+        let mut originals = found.keep(&file, self.system)?;
+        let names: Vec<_> = originals.iter().filter_map(|file| Some(file.path.file_name()?.to_string_lossy().into_owned())).collect();
+        let have_comments = originals.iter().any(secrets::Original::has_comments);
+        if !ask(strings.delete_files, strings.about_files(&names, have_comments), [strings.leave_files, strings.delete_them]) {
+            return Ok(Some(Vec::new()));
         }
-        self.forget_secrets()?;
-        settings.remove(SECRETS);
-        self.write_settings(&settings).map(Some)
+        originals.retain(|file| !file.delete(&id_of));
+        Ok(Some(originals.into_iter().map(|file| file.path).collect()))
     }
 
     fn must_be_installed(&self) -> Result<()> {
@@ -774,17 +776,18 @@ impl Work<'_> {
         if app.is_err() && system.exists(&setup.program()) {
             return app.map(|()| Vec::new());
         }
+        // Not any sooner, because nobody can give them back when the program stays.
+        let secrets = self.forget_secrets();
         let left = [setup.old_app(), setup.new_app(), setup.launcher(), setup.before()].map(|left| self.remove(&left));
         // This program itself may lie there.
         let _ = system.remove(&setup.update());
-        let done = std::iter::once(app).chain(left).chain([mode, system.hide_from_apps(&setup.name)]);
+        let done = std::iter::once(app).chain(left).chain([mode, secrets, system.hide_from_apps(&setup.name)]);
         Ok(done.filter_map(|done| Some(done.err()?.message)).collect())
     }
 
     /// Whoever installs it again is asked again.
     fn forget_mode(&self) -> Result<()> {
         self.forget_consent()?;
-        self.forget_secrets()?;
         // Damaged settings have no mode, and are for the user to repair.
         let Ok(mut settings) = self.settings() else { return Ok(()) };
         if settings.remove("mode").is_some() { self.write_settings(&settings) } else { Ok(()) }
@@ -1303,6 +1306,9 @@ mod tests {
         }
         fn exists(&self, path: &Path) -> bool {
             self.change(|inside| inside.files.keys().any(|file| file.starts_with(path)))
+        }
+        fn file_id(&self, _path: &Path) -> io::Result<FileId> {
+            Err(io::ErrorKind::Unsupported.into())
         }
         fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
             self.io("rename", from)?;
@@ -1912,10 +1918,13 @@ mod tests {
             let fake = Fake::with_script();
             fake.change(|inside| {
                 inside.apps.insert("Zerzura".into(), "2.0.0".into());
+                inside.files.insert(secrets::file(&setup().settings()), "kept".into());
                 inside.fails = Some(step);
             });
             let result = uninstall(&fake, &setup());
             fake.change(|inside| {
+                let stays = inside.files.contains_key(&setup().program());
+                assert!(!stays || inside.files.contains_key(&secrets::file(&setup().settings())), "{step}: so do the secrets");
                 let is_there = inside.files.keys().any(|file| file.starts_with(setup().app()));
                 let is_shown = inside.apps.contains_key("Zerzura");
                 assert!(is_there || !is_shown || inside.steps[step].starts_with("hide"), "{step}: what is shown is there");

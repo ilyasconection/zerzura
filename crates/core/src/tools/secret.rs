@@ -8,7 +8,7 @@ use crate::hand::{Combo, Permit};
 use crate::mode::{Mode, takes_text};
 use crate::platform::{Element, ElementId, Elements, Fields, Key, Role, WindowId};
 use crate::presence::{Answer, Question};
-use crate::secrets::{Kind, Named, Place, Secret};
+use crate::secrets::{Kind, Place, Secret};
 use crate::{Error, ErrorKind, Result};
 
 pub fn group() -> Group {
@@ -18,8 +18,8 @@ answers show [secret] instead, and pictures cover the field. Never ask the user 
         tools: vec![
             Tool::new::<Fill>(
                 "fill_secret",
-                "Fill a field with a secret the user keeps, without seeing it. Only into password fields, except username and email. At a new \
-website or app the user is asked first.",
+                "Fill a field with a secret the user keeps, without seeing it. Only a name, such as username or email, goes into a field that \
+is no password field. At a new website or app the user is asked first.",
                 json!({
                     "name": { "type": "string", "description": "From secret_list" },
                     "field": { "type": "string", "description": "What of it, such as username or password" },
@@ -43,15 +43,9 @@ impl Task for List {
         Access::Free
     }
     fn run(self, call: &Call) -> Result<Output> {
-        let secrets = call.hub.secrets.list()?;
-        if secrets.is_empty() {
-            return Ok(Output::text("The folder with the secrets is empty."));
-        }
-        let line = |(name, fields): (String, Result<Vec<String>>)| match fields {
-            Ok(fields) => format!("{name:?}: {}", fields.join(", ")),
-            Err(e) => format!("{name:?} cannot be used. {}", e.message),
-        };
-        Ok(Output::text(secrets.into_iter().map(line).collect::<Vec<_>>().join("\n")))
+        let secrets = call.hub.secrets.list(&*call.hub.platform)?;
+        let lines: Vec<_> = secrets.into_iter().map(|(name, fields)| format!("{name:?}: {}", fields.join(", "))).collect();
+        Ok(Output::text(lines.join("\n")))
     }
 }
 
@@ -85,28 +79,24 @@ impl Task for Fill {
     }
     fn run(self, call: &Call) -> Result<Output> {
         let hub = call.hub;
-        let kind = Kind::of(&self.field);
-        // Before the user is asked about something that is not there.
-        let (secret, _) = hub.secrets.get(&self.name, &self.field, &*hub.platform)?;
+        let kind = self.kind();
+        // Before the user is asked about something that is not there. The value itself does not wait for the answer.
+        let (name, _) = hub.secrets.get(&self.name, &self.field, &*hub.platform)?;
         let (window, element) = call.session.element(&self.ref_id)?;
         if kind == Kind::Secret {
             hub.platform.check_not_filmed(window)?;
         }
         call.reveal(window, &element)?;
         let target = self.target(call, window, element.id)?;
-        let is_known = hub.secrets.is_known(&secret, kind, &target.place);
+        let places = hub.secrets.places(&name, kind, &*hub.platform);
+        let is_known = places.iter().any(|allowed| target.place.is_covered_by(allowed));
         if !is_known || !target.place.stays_the_same() || hub.config.mode == Mode::Safe {
-            self.ask(call, &secret, &target.place, is_known)?;
+            self.ask(call, &name, &target.place, (!is_known).then_some(&places))?;
             // The question took the focus.
             call.reveal(window, &element)?;
         }
 
-        let (now, value) = hub.secrets.get(&secret.name, &self.field, &*hub.platform)?;
-        if now != secret {
-            let text = "The file with this secret was replaced meanwhile. Nothing was filled in. Call fill_secret again.";
-            return Err(Error::new(ErrorKind::Stale, text));
-        }
-        let name = &secret.name;
+        let (_, value) = hub.secrets.get(&name, &self.field, &*hub.platform)?;
         if kind == Kind::Secret {
             hub.platform.hide_from_now_on(value.text())?;
         }
@@ -144,7 +134,7 @@ type it.";
         if got_all.is_none() {
             text += " The app does not tell whether all of it got there.";
         }
-        if hub.secrets.remember(&secret, kind, target.place, &*hub.platform).is_err() {
+        if hub.secrets.remember(&name, kind, target.place, &*hub.platform).is_err() {
             text += " That the user allowed it could not be kept, so the next time they are asked again.";
         }
         Ok(Output::text(text))
@@ -152,29 +142,40 @@ type it.";
 }
 
 impl Fill {
+    /// Any other word than the known ones leads to no value.
+    fn kind(&self) -> Kind {
+        Kind::of(&self.field).unwrap_or(Kind::Secret)
+    }
+
     /// Where the value would go now, when it may go there at all.
     fn target(&self, call: &Call, window: WindowId, element: ElementId) -> Result<Target> {
         let refused = |text: &str| Err(Error::new(ErrorKind::Denied, format!("{text} Nothing was filled in.")));
         let nothing = |e: Error| Error::new(e.kind, format!("{} Nothing was filled in.", e.message));
+        // The page is the last thing to look at.
+        let scripts = if self.kind() == Kind::Secret { call.hub.platform.check_no_scripts(window) } else { Ok(()) };
         let field = call.platform().field(window, element).map_err(nothing)?;
-        if !field.hides && Kind::of(&self.field) == Kind::Secret {
+        if !field.hides && self.kind() == Kind::Secret {
             return refused(
-                "This is no password field, so everybody could read the value there. Only username and email go into other fields.",
+                "This is no password field, so everybody could read the value there. Only a name, such as username or email, goes into other \
+fields.",
             );
         }
         let element = field.element;
         if element.states.disabled || element.states.read_only || !takes_text(&element) {
             return refused("Nothing can be typed there now.");
         }
-        Ok(Target { place: Place::of(&field.surroundings)?, role: element.role, native_id: element.native_id, hides: field.hides })
+        let place = Place::of(&field.surroundings)?;
+        if !matches!(place, Place::App(_)) {
+            scripts?;
+        }
+        Ok(Target { place, role: element.role, native_id: element.native_id, hides: field.hides })
     }
 
-    fn ask(&self, call: &Call, secret: &Named, place: &Place, is_known: bool) -> Result<()> {
+    /// `elsewhere` is where it was allowed so far, when this place is new.
+    fn ask(&self, call: &Call, name: &str, place: &Place, elsewhere: Option<&Vec<Place>>) -> Result<()> {
         let hub = call.hub;
-        let name = &secret.name;
-        let elsewhere = (!is_known).then(|| hub.secrets.places(secret, Kind::of(&self.field)));
         let question = Question {
-            text: hub.strings.may_fill(name, &self.field, place, elsewhere.as_deref()),
+            text: hub.strings.may_fill(name, &self.field, place, elsewhere.map(Vec::as_slice)),
             choices: vec![hub.strings.allow.into(), hub.strings.refuse.into()],
             allow_text: false,
             read_aloud: false,

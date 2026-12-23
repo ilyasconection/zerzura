@@ -16,7 +16,7 @@ use crate::log::Log;
 use crate::platform::{Element, ElementId, Elements, Platform, WindowId};
 use crate::presence::{Answer, Light, Presence, Question};
 use crate::record::Films;
-use crate::secrets::Secrets;
+use crate::secrets::{self, Secrets};
 use crate::strings::Strings;
 use crate::tools::{Access, Call, Group, Output, Part, Tool};
 use crate::turn::Turns;
@@ -206,10 +206,10 @@ impl Drop for OnlyQuestion<'_> {
 
 impl Hub {
     pub fn new(config: Config, platform: Arc<dyn Platform>, presence: Arc<dyn Presence>, mut groups: Vec<Group>) -> Arc<Self> {
-        let secrets = Secrets::new(&config, &*platform);
-        if secrets.are_chosen() {
+        if secrets::are_kept(&config.settings, &*platform) {
             groups.push(tools::for_secrets());
         }
+        let filled = config.data_dir.join("filled.json");
         let hub = Arc::new_cyclic(|this: &Weak<Self>| {
             let this = this.clone();
             presence.on_stop(Arc::new(move || {
@@ -222,9 +222,9 @@ impl Hub {
                 light: Light::new(presence.clone(), config.hold),
                 log: Arc::new(Log::new(config.log_file.clone())),
                 films: Films::default(),
-                secrets,
+                secrets: Secrets::new(config.settings.clone()),
                 config,
-                platform: Arc::new(Guard::new(platform)),
+                platform: Arc::new(Guard::new(platform).known_in(filled)),
                 presence,
                 turns: Turns::default(),
                 groups,
@@ -235,7 +235,8 @@ impl Hub {
                 updates: OnceLock::new(),
             }
         });
-        hub.know_secrets();
+        // From the start on and not only once they are filled in, because other programs can show the same text too.
+        hub.secrets.show_hidden(&*hub.platform, |value| drop(hub.platform.hide_from_now_on(value)));
         // Without it, no stop could be kept.
         let _ = fs::create_dir_all(&hub.config.data_dir);
         // Otherwise a restart would undo a stop.
@@ -439,7 +440,6 @@ impl Hub {
             output = self.stopped(session);
             output.parts.extend(rest);
         }
-        self.know_secrets();
         // Last, so nothing gets around it, whatever a tool put its answer together from.
         for part in &mut output.parts {
             if let Part::Text(text) = part {
@@ -447,12 +447,6 @@ impl Hub {
             }
         }
         output
-    }
-
-    /// From the start on and not only once they are filled in, because other programs can show these files too.
-    fn know_secrets(&self) {
-        // One that is too short to be hidden cannot be filled in either.
-        self.secrets.look(|value| drop(self.platform.hide_from_now_on(value)));
     }
 
     pub(crate) fn log_call(&self, session: &Session, tool: &str, ok: bool, problem: Option<ErrorKind>, started: Instant, in_batch: bool) {

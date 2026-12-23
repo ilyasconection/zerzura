@@ -130,7 +130,6 @@ mod tests {
             idle: Duration::ZERO,
             silence: Duration::ZERO,
             show_in_remote: "auto".into(),
-            secrets: None,
             mode: Mode::Bypass,
         };
         let hub = Hub::new(config, Arc::new(Fake::default()), Arc::new(Pretend::default()), tools::all());

@@ -33,7 +33,12 @@ struct Layer {
 /// Goes by what a page cannot change. Firefox and Internet Explorer let a page choose the address they tell, so there
 /// is no telling what the field is part of. Any other app chooses for itself what it tells, down to the names of its
 /// frameworks and windows, so only the browsers that are known are believed. `program` is the one the window belongs to.
-fn surroundings(path: &[Layer], program: Option<PathBuf>, installed_in: &[PathBuf]) -> Result<Surroundings> {
+fn surroundings(
+    path: &[Layer],
+    program: Option<PathBuf>,
+    installed_in: &[PathBuf],
+    started_with: impl FnOnce() -> Option<Vec<String>>,
+) -> Result<Surroundings> {
     let unsure = |text: &str| Err(Error::new(ErrorKind::Denied, format!("{text} Ask the user to fill it in.")));
     let lets_pages_choose =
         |layer: &Layer| matches!(layer.framework.as_str(), "Gecko" | "InternetExplorer") || layer.class.starts_with("Mozilla");
@@ -48,7 +53,7 @@ fn surroundings(path: &[Layer], program: Option<PathBuf>, installed_in: &[PathBu
             return unsure("This field belongs to the browser itself and not to a page, so it does not tell who gets the value.");
         }
         let addresses = path.iter().filter(|layer| is_page(layer)).map(|layer| layer.address.clone()).collect();
-        return Ok(Surroundings::Pages { addresses, program });
+        return Ok(Surroundings::Pages { addresses, program, started_with: started_with() });
     }
     let shows_pages = |layer: &Layer| {
         layer.is_document || layer.native_id == PAGE_ID || layer.framework == CHROMIUM.0 || layer.class.starts_with(CHROMIUM.1)
@@ -107,9 +112,10 @@ mod real {
     use zerzura_core::secrets::Zeroizing;
 
     use super::*;
-    use crate::elements::{CHANGE_LIMIT, Tools, in_apartment, is_nothing, outline, problem, text};
+    use crate::elements::{CHANGE_LIMIT, Tools, address, in_apartment, is_nothing, outline, problem, text};
     use crate::files::known_folder;
-    use crate::install::UserSeal;
+    use crate::install::{UserSeal, split};
+    use crate::remote::command_line;
     use crate::{Desktop, apps, screen};
 
     /// Deeper than any page. A page that goes deeper could hide where it ends.
@@ -177,15 +183,17 @@ mod real {
             }
         };
         if layer.native_id == PAGE_ID {
-            // The property of the same name is something else in Chromium, and there the page chooses it.
-            let value = unsafe { raw.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) };
-            layer.address = match value.and_then(|value| unsafe { value.CurrentValue() }) {
-                Ok(address) => text(&address),
-                Err(e) if is_nothing(&e) => String::new(),
-                Err(e) => return Err(problem(e)),
-            };
+            layer.address = address(raw)?;
         }
         Ok(layer)
+    }
+
+    /// What a browser was started with. What it starts for its pages has no windows, so the process of a window is the browser
+    /// itself.
+    fn started_with(process: u32) -> Option<Vec<String>> {
+        let args = split(&command_line(process)?);
+        // The first one is the program. Without it, the line could not be read.
+        args.split_first().map(|(_, args)| args.to_vec())
     }
 
     /// The process of the Store app in this window, when that is one.
@@ -217,7 +225,7 @@ mod real {
                     element: outline(&raw),
                     // The outline takes unknown for yes.
                     hides: unsafe { raw.CachedIsPassword() }.is_ok_and(|hides| hides.as_bool()),
-                    surroundings: surroundings(&path(tools, &target)?, apps::program_path(owner), &installed_in)?,
+                    surroundings: surroundings(&path(tools, &target)?, apps::program_path(owner), &installed_in, || started_with(owner))?,
                 })
             })
         }
@@ -287,14 +295,14 @@ mod tests {
     const APP: &str = r"C:\Apps\mail.exe";
 
     fn told(program: &str, path: &[Layer]) -> Result<Surroundings> {
-        surroundings(path, Some(program.into()), &[r"C:\Program Files".into()])
+        surroundings(path, Some(program.into()), &[r"C:\Program Files".into()], || Some(Vec::new()))
     }
 
     #[test]
     fn a_page_is_known_by_its_own_address_and_those_around_it() {
         let pages = |addresses: &[&str]| {
             let addresses = addresses.iter().map(|address| (*address).to_owned()).collect();
-            Ok(Surroundings::Pages { addresses, program: BROWSER.into() })
+            Ok(Surroundings::Pages { addresses, program: BROWSER.into(), started_with: Some(Vec::new()) })
         };
         let frame = || web("RootWebArea", "https://frame.example/");
         let page = || web("RootWebArea", "https://page.example/");
@@ -317,7 +325,7 @@ mod tests {
     fn an_app_is_known_by_its_program() {
         let path = [layer("WPF", "PasswordBox", "pass", ""), layer("WPF", "Window", "", ""), window("#32769")];
         assert_eq!(told(APP, &path), Ok(Surroundings::Program(APP.into())));
-        assert_eq!(surroundings(&path, None, &[]), Ok(Surroundings::Program(PathBuf::new())));
+        assert_eq!(surroundings(&path, None, &[], || None), Ok(Surroundings::Program(PathBuf::new())));
     }
 
     #[test]

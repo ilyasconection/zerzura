@@ -189,6 +189,8 @@ fn commands_are_shown_whole_with_their_folder() {
     for app in ["cmd.exe.", "wsl", "C:\\Downloads\\x.scr", "C:\\Users\\a\\Desktop\\Notes.lnk"] {
         is_asked(&setup, &session, "desktop_launch", json!({ "app": app }));
     }
+    let question = is_asked(&setup, &session, "desktop_launch", json!({ "app": "chrome", "args": ["--ignore-certificate-errors"] }));
+    assert!(question.contains("change security"), "{question}");
 }
 
 #[test]
@@ -739,7 +741,7 @@ fn a_drive_that_is_not_ready_stops_nothing_but_the_way_to_it() {
     fs::create_dir_all(&kept).unwrap();
     fs::create_dir_all(&work).unwrap();
     fs::set_permissions(&kept, fs::Permissions::from_mode(0o000)).unwrap();
-    let setup = Setup::with(json!({ "mode": "safe", "secrets": kept }), Vec::new);
+    let setup = Setup::with(json!({ "mode": "safe", "source": kept }), Vec::new);
     let session = setup.open();
     goes_on(&setup, &session, "files_list", json!({ "path": work }));
     for path in [kept.clone(), kept.join("a.txt")] {
@@ -779,6 +781,112 @@ fn a_path_in_any_field_is_judged_when_it_is_confirmed() {
 }
 
 #[test]
+fn a_path_is_judged_in_whatever_way_it_is_filled_in() {
+    let setup = Setup::safe();
+    let session = setup.open();
+    let (own, paste) = (setup.dir.display().to_string(), json!({ "combo": "ctrl+v" }));
+    let field = |value: &str| vec![with_value(with_focus(shown(Role::TextField, "Address", 10)), value)];
+    dialog(&setup, "chrome.exe", "Open", field(""));
+    is_asked(&setup, &session, "desktop_type", json!({ "text": "file:C%3A/Users" }));
+    let (start, end) = own.split_at(own.len() - 3);
+    let whole = format!("{own}/file:x");
+
+    dialog(&setup, "editor.exe", "Open", field(start));
+    let address = setup.find(&session, 1, "Address");
+    for (tool, args) in [
+        ("desktop_type", json!({ "text": end })),
+        ("desktop_type", json!({ "ref_id": address, "text": end })),
+        ("desktop_set_value", json!({ "ref_id": address, "value": whole })),
+        ("desktop_clipboard", json!({ "action": "set", "text": own })),
+    ] {
+        let refused = setup.refused(&session, tool, args.clone());
+        assert!(refused.contains("Zerzura itself"), "{tool} {args}: {refused}");
+    }
+    for (before, copied) in [("", own.as_str()), (start, end)] {
+        dialog(&setup, "editor.exe", "Open", field(before));
+        setup.desktop.change(|d| d.clipboard = Some(copied.into()));
+        for keys in [paste.clone(), json!({ "combo": "shift+insert" })] {
+            assert!(setup.refused(&session, "desktop_press", keys).contains("Zerzura itself"), "{copied}");
+        }
+    }
+
+    dialog(&setup, "editor.exe", "Letter", field("Dear "));
+    goes_on(&setup, &session, "desktop_type", json!({ "text": "reader" }));
+    goes_on(&setup, &session, "desktop_clipboard", json!({ "action": "set", "text": "See /work/notes" }));
+    goes_on(&setup, &session, "desktop_press", paste);
+}
+
+#[test]
+fn scripts_and_the_tools_for_makers_of_pages_are_asked_about_in_a_browser() {
+    let setup = Setup::safe();
+    let session = setup.open();
+    let field = |value: &str| vec![with_value(with_focus(shown(Role::TextField, "Address", 10)), value)];
+    let keys = ["f12", "ctrl+shift+i", "ctrl+shift+j", "ctrl+shift+c"];
+    dialog(&setup, "chrome.exe", "Page", field("javascript"));
+    for combo in keys {
+        is_asked(&setup, &session, "desktop_press", json!({ "combo": combo }));
+    }
+    is_asked(&setup, &session, "desktop_type", json!({ "text": ":alert(1)" }));
+    dialog(&setup, "chrome.exe", "Page", field("javascript:alert(1)"));
+    is_asked(&setup, &session, "desktop_press", json!({ "combo": "enter" }));
+    // From behind.
+    dialog(&setup, "chrome.exe", "Page", field(":alert(1)"));
+    is_asked(&setup, &session, "desktop_type", json!({ "text": "javascript" }));
+    dialog(&setup, "excel.exe", "Book", field("javascript"));
+    for combo in keys {
+        goes_on(&setup, &session, "desktop_press", json!({ "combo": combo }));
+    }
+    goes_on(&setup, &session, "desktop_type", json!({ "text": ": The Good Parts" }));
+
+    let click = json!({ "x": 50, "y": 20, "window_id": 1 });
+    for (app, role, name, is_risky) in [
+        ("chrome.exe", Role::MenuItem, "Inspect", true),
+        ("chrome.exe", Role::MenuItem, "Periksa Ctrl+Shift+I", true),
+        ("editor.exe", Role::MenuItem, "Inspect", false),
+        ("chrome.exe", Role::Button, "Periksa", false),
+        ("chrome.exe", Role::Link, "Proceed to www.bank.example.com (unsafe)", true),
+        ("chrome.exe", Role::Link, "Lanjutkan ke www.bank.example.com (tidak aman)", true),
+        ("chrome.exe", Role::Link, "Why unsafe sites are shown", false),
+    ] {
+        dialog(&setup, app, "Page", vec![shown(role, name, 10)]);
+        let step = if is_risky {
+            |s: &Setup, id: &str, args| drop(is_asked(s, id, "desktop_click", args))
+        } else {
+            |s: &Setup, id: &str, args| goes_on(s, id, "desktop_click", args)
+        };
+        step(&setup, &session, click.clone());
+    }
+    dialog(&setup, "chrome.exe", "Page", vec![with_focus(shown(Role::MenuItem, "Inspect", 10))]);
+    is_asked(&setup, &session, "desktop_press", json!({ "combo": "enter" }));
+    dialog(&setup, "chrome.exe", "Page", vec![with_focus(shown(Role::MenuItem, "Back", 10))]);
+    is_asked(&setup, &session, "desktop_press", json!({ "combo": "n" }));
+    goes_on(&setup, &session, "desktop_press", json!({ "combo": "enter" }));
+
+    // This menu does not tell that it is open.
+    dialog(&setup, "chrome.exe", "Page", vec![with_focus(shown(Role::Button, "Later", 10))]);
+    goes_on(&setup, &session, "desktop_press", json!({ "combo": "n" }));
+    goes_on(&setup, &session, "desktop_type", json!({ "text": "nn" }));
+    goes_on(&setup, &session, "desktop_click", json!({ "x": 20, "y": 20, "button": "right" }));
+    is_asked(&setup, &session, "desktop_press", json!({ "combo": "n" }));
+    is_asked(&setup, &session, "desktop_type", json!({ "text": "nn" }));
+    let later = setup.find(&session, 1, "Later");
+    is_asked(&setup, &session, "desktop_type", json!({ "text": "nn", "ref_id": later }));
+}
+
+#[test]
+fn a_word_that_ends_like_the_start_of_an_address_is_none() {
+    let setup = Setup::safe();
+    let session = setup.open();
+    for text in ["File: laporan", "Profile: Anna", "Dockerfile: fixed", "a file:x"] {
+        dialog(&setup, "editor.exe", "Letter", vec![with_focus(shown(Role::TextField, "Text", 10))]);
+        goes_on(&setup, &session, "desktop_type", json!({ "text": text }));
+        dialog(&setup, "editor.exe", "Letter", vec![with_value(with_focus(shown(Role::TextField, "Text", 10)), text)]);
+        goes_on(&setup, &session, "desktop_type", json!({ "text": " more" }));
+        goes_on(&setup, &session, "desktop_press", json!({ "combo": "enter" }));
+    }
+}
+
+#[test]
 fn what_starts_when_the_user_signs_in_is_asked_about() {
     let setup = Setup::safe();
     let session = setup.open();
@@ -797,6 +905,12 @@ fn what_starts_when_the_user_signs_in_is_asked_about() {
         dialog(&setup, app, "Work", vec![address.clone()]);
         is_asked(&setup, &session, "desktop_press", enter.clone());
     }
+    let ref_id = setup.find(&session, 1, "Address");
+    let path = folder.join("a.txt").display().to_string();
+    is_asked(&setup, &session, "desktop_set_value", json!({ "ref_id": ref_id, "value": path }));
+    is_asked(&setup, &session, "desktop_type", json!({ "ref_id": ref_id, "text": path }));
+    goes_on(&setup, &session, "desktop_clipboard", json!({ "action": "set", "text": path }));
+    is_asked(&setup, &session, "desktop_press", json!({ "combo": "ctrl+v" }));
     dialog(&setup, "explorer.exe", "Programs", vec![shown(Role::Option, "Startup", 10), shown(Role::Option, "tool", 40)]);
     is_asked(&setup, &session, "desktop_click", at(10));
     is_asked(&setup, &session, "desktop_drag", over(40, 10));

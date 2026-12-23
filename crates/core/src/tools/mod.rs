@@ -127,6 +127,10 @@ pub trait Task: DeserializeOwned + Send + 'static {
 pub trait Ready: Send {
     fn access(&self) -> Access;
     fn subject(&self, call: &Call) -> Result<Subject>;
+    /// Whether the yes for what was there before also counts for what is there now.
+    fn is_same(&self, before: &Subject, now: &Subject) -> bool {
+        before == now
+    }
     fn run(self: Box<Self>, call: &Call) -> Result<Output>;
 }
 
@@ -562,7 +566,7 @@ impl<'a> Call<'a> {
             self.check()?;
             self.platform().focus_window(front)?;
         }
-        if ready.subject(self)? != subject {
+        if !ready.is_same(&subject, &ready.subject(self)?) {
             return Err(Error::new(ErrorKind::Stale, "The screen changed while the user was answering. Nothing was done. Look again."));
         }
         Ok(())

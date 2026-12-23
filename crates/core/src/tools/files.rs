@@ -110,7 +110,7 @@ pub(super) fn find(call: &Call, places: &[Place]) -> Result<Vec<PathBuf>> {
 pub fn open<'a>(call: &Call<'a>) -> Result<Disk<'a>> {
     let config = &call.hub.config;
     let own: Vec<_> = config.own_files.iter().map(PathBuf::as_path).collect();
-    let loose: Vec<_> = config.source.iter().chain(&config.secrets).map(PathBuf::as_path).collect();
+    let loose: Vec<_> = config.source.iter().map(PathBuf::as_path).collect();
     Disk::new(call.platform(), &own, &loose)
 }
 

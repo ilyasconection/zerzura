@@ -43,11 +43,7 @@ impl Files for Desktop {
     }
 
     fn file_id(&self, path: &Path) -> io::Result<FileId> {
-        // Without asking for access, this also works while another program keeps the file to itself, and a file
-        // that is only online stays there.
-        let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
-        let file = OpenOptions::new().access_mode(0).share_mode(share.0).custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0).open(path)?;
-        number(HANDLE(file.as_raw_handle()), path)
+        file_id(path)
     }
 
     fn free_space(&self, folder: &Path) -> io::Result<u64> {
@@ -86,6 +82,14 @@ impl Files for Desktop {
         }
         unsafe { MoveFileExW(&HSTRING::from(from), &HSTRING::from(to), how) }.map_err(system)
     }
+}
+
+pub(crate) fn file_id(path: &Path) -> io::Result<FileId> {
+    // Without asking for access, this also works while another program keeps the file to itself, and a file
+    // that is only online stays there.
+    let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    let file = OpenOptions::new().access_mode(0).share_mode(share.0).custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0).open(path)?;
+    number(HANDLE(file.as_raw_handle()), path)
 }
 
 /// Tells an open file apart from all others. `path` is only needed for disks that number nothing.
