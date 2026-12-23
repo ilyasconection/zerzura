@@ -503,11 +503,4 @@ offers the update.
 
 ## License
 
-[Apache License 2.0](LICENSE). You may use, change and share Zerzura, also in commercial work.
-
-If you share Zerzura, or something made from it, you must include the license and the credit in [NOTICE](NOTICE), as the
-license describes. If you only use Zerzura, you do not have to give credit, but it is appreciated. For example:
-
-> Built with Zerzura by ilyasconection, https://github.com/ilyasconection/zerzura
-
-The software inside `zerzura.exe` that others wrote is listed in [THIRD-PARTY-LICENSES.txt](THIRD-PARTY-LICENSES.txt).
+[Apache License 2.0](LICENSE). Libraries from others are listed in [THIRD-PARTY-LICENSES.txt](THIRD-PARTY-LICENSES.txt).
