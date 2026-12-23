@@ -19,7 +19,7 @@ use tokio::runtime::Runtime;
 
 use crate::session::{Hub, Session};
 use crate::tools::{Output, Part};
-use crate::{Cancel, Error, ErrorKind, Result};
+use crate::{Cancel, Error, ErrorKind, Result, admin};
 
 const PATH: &str = "/mcp";
 const SESSION: &str = "mcp-session-id";
@@ -55,7 +55,8 @@ pub struct Server {
 
 impl Server {
     pub fn start(hub: Arc<Hub>, listener: TcpListener) -> std::io::Result<Self> {
-        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+        let mut runtime = tokio::runtime::Builder::new_multi_thread();
+        let runtime = runtime.worker_threads(2).enable_all().on_thread_start(admin::usual_from_here_on).build()?;
         listener.set_nonblocking(true)?;
         let address = listener.local_addr()?;
         let listener = {

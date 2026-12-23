@@ -6,7 +6,7 @@
 ![Any MCP client](https://img.shields.io/badge/MCP-any%20client-1d2350?style=for-the-badge)
 ![Any AI model with tool calling](https://img.shields.io/badge/AI%20model-your%20choice-e2a233?style=for-the-badge)
 ![Written in Rust](https://img.shields.io/badge/Rust-one%20.exe-b4583a?style=for-the-badge)
-![MIT license](https://img.shields.io/badge/license-MIT-165c61?style=for-the-badge)
+![Apache 2.0 license](https://img.shields.io/badge/license-Apache--2.0-165c61?style=for-the-badge)
 
 **Let the AI you already use work in the Windows apps it could never reach.**
 
@@ -66,8 +66,9 @@ SDKs, and `mcp-remote`. The other settings under [Connect a client](#connect-a-c
 
 ## Safe or Bypass
 
-You choose this when you install, and you can change it with `zerzura mode`. Only a click at the computer changes it: the
-assistant cannot.
+You choose this when you install. To change it later, run `zerzura mode`, or tell your assistant "switch to Bypass" or
+"switch to Safe". The assistant then uses the tool `zerzura_mode`, and Zerzura shows its own window on your screen. Only
+your click in that window changes the mode: the assistant cannot choose. The connection drops for a moment and comes back.
 
 | | Safe (recommended) | Bypass. **Caution!** |
 |---|---|---|
@@ -83,7 +84,8 @@ catches the usual cases. **It is a net, not a guarantee.** A small mark on the s
 |---|---|
 | Run on macOS or Linux | Not yet. It controls a Windows desktop only |
 | Work while the PC is locked, asleep or signed out | It needs the desktop you see. Keep the PC awake |
-| Control apps that run as administrator, or answer a UAC prompt | Windows blocks this. Do that step yourself |
+| Control apps that run as administrator | Windows blocks this, unless you turn on [administrator rights](#administrator-rights) |
+| Answer a UAC prompt | Windows blocks this. Do that step yourself |
 | Use `Ctrl+Alt+Delete` | Windows blocks this too |
 | Solve a captcha | A captcha asks whether you are a person, so it is yours. The assistant calls you, then goes on |
 | Leave the mouse to you | You share one mouse and keyboard, so let it finish or press stop |
@@ -120,12 +122,17 @@ Stop ends the work, but it does not undo what was already done.
 ## Install
 
 You need Windows 10 (version 2004 or newer) or Windows 11. Nothing else: Zerzura is one file, and administrator rights are
-not needed.
+not needed to install it.
 
-1. Put `zerzura.exe` and `zerzura.json` in a folder of their own that you will keep. When a newer version appears there,
-   Zerzura offers to install it. [Build them yourself](#development), as there is no download yet.
-2. Double-click `zerzura.exe`.
-3. Choose [Safe or Bypass](#safe-or-bypass), and wait for the message that says it is installed.
+1. Download `zerzura.exe` and `zerzura.json` from the
+   [latest release](https://github.com/ilyasconection/zerzura/releases/latest), and put both in a folder of their own that
+   you will keep. When a newer version appears there, Zerzura offers to install it. You can also
+   [build them yourself](#development).
+2. Check the file. In PowerShell, in that folder, run `Get-FileHash .\zerzura.exe`. The hash must be the same as `sha256`
+   in the `zerzura.json` of the same release. Capital or small letters make no difference. This shows that the download is
+   complete and matches the release, not who made it.
+3. Double-click `zerzura.exe`. It is not signed yet, so Windows can warn you about it, or block it.
+4. Choose [Safe or Bypass](#safe-or-bypass), and wait for the message that says it is installed.
 
 If something fails, the message says why, and an earlier version keeps running. Zerzura now starts each time you sign in to
 Windows, and starts again if it crashes.
@@ -146,6 +153,8 @@ Its files are in `%LOCALAPPDATA%\Zerzura`:
 |---|---|
 | `zerzura install` | Install, or replace the version that is there. A double click does the same |
 | `zerzura mode` | Choose between Safe and Bypass |
+| `zerzura admin on` | Allow [administrator rights](#administrator-rights). Only with Bypass |
+| `zerzura admin off` | Take that permission back |
 | `zerzura secrets <folder>` | Keep the passwords in this folder. See [Passwords](#passwords) |
 | `zerzura secrets --off` | Delete all passwords that Zerzura keeps |
 | `zerzura uninstall` | Remove it |
@@ -160,6 +169,20 @@ Its files are in `%LOCALAPPDATA%\Zerzura`:
 | `--quiet` | Show a window only when something goes wrong or has to be answered | off |
 
 What you do not give stays as it was.
+
+### Administrator rights
+
+**Optional, only with Bypass.** `zerzura admin on` lets the assistant start programs as administrator and work in their
+windows. Windows asks you once; User Account Control stays as it is, and its question for other programs is still yours to
+answer. Files, settings and the clipboard are still handled with your usual rights. A saved recipe that another program
+changed is not run. `zerzura admin off`, or going back to Safe, removes it again. After every update, and when you change
+the key or the address, you are asked anew. It only works while Zerzura listens on this computer alone (`127.0.0.1`).
+
+**While it is on, whoever has Zerzura's key (the token) is an administrator of this computer.** That includes your assistant, every
+program on the computer or in the container that your assistant runs in, and a harmful program that already runs under
+your account: it can read the key, and then gets these rights without a question from Windows. Without this permission it
+could not. So turn it on only when you need it, and off afterwards, and say no when Zerzura or Windows asks for it and you
+did not just type `zerzura admin on` or update Zerzura.
 
 ### Uninstall
 
@@ -300,7 +323,7 @@ restart of Zerzura. Actions that were already done are not undone, and windows t
 | `desktop_set_value` | Fill in a field at once. Better for long text |
 | `desktop_act` | Focus, expand, collapse or select something without the mouse |
 | `desktop_window` | Focus, move, resize or close a window |
-| `desktop_launch` | Open a program, a file or a web address |
+| `desktop_launch` | Open a program, a file or a web address. With `admin`, start a program as [administrator](#administrator-rights) |
 | `desktop_clipboard` | Read, fill or empty the clipboard |
 | `desktop_batch` | Do several steps in one call |
 | `desktop_release` | Say that the work is done |
@@ -308,6 +331,7 @@ restart of Zerzura. Actions that were already done are not undone, and windows t
 | `record_start`, `record_stop` | Record one window |
 | `files_list`, `files_copy`, `files_to_clipboard` | Look at files, copy them, or put them on the clipboard |
 | `ask_user` | Ask you something on your screen |
+| `zerzura_mode` | Show the window where you choose Safe or Bypass. The choice is yours alone |
 | `secret_list`, `fill_secret` | Name the passwords you keep, and fill one in without seeing it. Only there once you keep some |
 
 A click checks what is there first: if another window has come in between, nothing is clicked. Every action waits until the
@@ -384,6 +408,9 @@ recorded.
 
 What this does not stop:
 
+- An assistant that takes an unusual route on purpose. The guard has known gaps, for example around the developer tools and
+  menus of a browser, the address bar in Safe, and covering a filled-in field again after Zerzura restarts. Do not treat it
+  as a barrier against an assistant that tries to get the password.
 - A password that the page itself shows or sends somewhere else, or that a script reads which got there in a way that
   Zerzura does not notice, such as a browser extension.
 - A false site behind a certificate warning that was clicked away. Read such a warning yourself.
@@ -395,6 +422,8 @@ What this does not stop:
 
 **The assistant can do almost anything you can do on this computer.** No app or website is blocked. In Safe, Zerzura asks
 you before a step that is hard to undo. In Bypass, it does not. Either way, you hold the switch.
+
+To report a vulnerability, see [SECURITY.md](SECURITY.md).
 
 What protects you:
 
@@ -411,15 +440,16 @@ What to keep in mind:
 - A web page, document or message can contain text that tries to steer the assistant. Zerzura tells the assistant to
   treat text on the screen as content, not as instructions. That is advice to the assistant, not a barrier.
 - The assistant works in your own browser, so it can use every account you are signed in to there.
-- Anyone who has the token and can reach the port can control your desktop. Keep the token secret.
+- Anyone who has the token and can reach the port can control your desktop. Keep the token secret. With
+  [administrator rights](#administrator-rights) on, they are also an administrator of the computer.
 - The connection is plain HTTP. If you open it to your network with `--host`, the token travels unencrypted.
 - Your yes to Bypass is sealed by Windows, so nobody can turn it on by editing the settings. That does not protect
   against another program that runs as you: such a program can do everything you can.
 - An update is installed only after you click. Whoever can write to the source folder decides what is offered, so keep
   that folder to yourself.
 
-The log holds tool names, times and whether a call succeeded. It never holds screen content, typed text or file
-names.
+The log holds tool names, times and whether a call succeeded. It never holds screen content or typed text, and no file
+names, except the name of a program that was started as administrator.
 
 ## How it works
 
@@ -466,4 +496,11 @@ offers the update.
 
 ## License
 
-[MIT](LICENSE)
+[Apache License 2.0](LICENSE). You may use, change and share Zerzura, also in commercial work.
+
+If you share Zerzura, or something made from it, you must include the license and the credit in [NOTICE](NOTICE), as the
+license describes. If you only use Zerzura, you do not have to give credit, but it is appreciated. For example:
+
+> Built with Zerzura by ilyasconection, https://github.com/ilyasconection/zerzura
+
+The software inside `zerzura.exe` that others wrote is listed in [THIRD-PARTY-LICENSES.txt](THIRD-PARTY-LICENSES.txt).

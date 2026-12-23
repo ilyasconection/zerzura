@@ -122,6 +122,7 @@ mod tests {
             port: 0,
             language: "en".into(),
             token: Token::new(&"x".repeat(40)).unwrap(),
+            token_file: Default::default(),
             log_file: None,
             data_dir: Path::new("/nowhere").into(),
             own_files: Vec::new(),

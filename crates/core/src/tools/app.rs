@@ -13,7 +13,7 @@ use crate::files::{found_needs_a_yes, leads_to_zerzura, needs_a_yes};
 use crate::mode::{Effect, Mode, effect_of_launch, is_zerzura};
 use crate::platform::{Launch, Window, WindowChange, WindowId};
 use crate::program::paths_in;
-use crate::{Error, ErrorKind, Result};
+use crate::{Error, ErrorKind, Result, admin};
 
 /// How long a program gets to show a window.
 const TO_START: Duration = Duration::from_secs(15);
@@ -50,6 +50,7 @@ each path in double quotes, with a space in between.",
                     "app": { "type": "string", "description": "Name, full path or address" },
                     "args": { "type": "array", "items": { "type": "string" } },
                     "cwd": { "type": "string" },
+                    "admin": { "type": "boolean", "description": "With administrator rights, if the user allowed them. Programs only. Start PowerShell with -NoProfile then" },
                 }),
                 &["app"],
             ),
@@ -143,6 +144,8 @@ struct Start {
     #[serde(default)]
     args: Vec<String>,
     cwd: Option<PathBuf>,
+    #[serde(default)]
+    admin: bool,
 }
 
 impl Start {
@@ -174,6 +177,15 @@ another way. Tell the user what you need.";
     }
 }
 
+/// Only there when the user allowed it.
+fn starter<'a>(call: &'a Call) -> Result<&'a admin::Starter> {
+    call.hub.given.get().map(|given| &given.starter).ok_or_else(|| {
+        let text = "Zerzura has no administrator rights to give. Nothing was started. Leave admin out, or tell the user what you need them for: \
+only they can allow it, with `zerzura admin on` in a terminal, when Zerzura is in Bypass.";
+        Error::new(ErrorKind::Denied, text)
+    })
+}
+
 /// The window a program that was just started shows, new or not.
 fn its_window(before: &HashMap<WindowId, (String, bool)>, now: &[Window], pid: Option<u32>, waited: Duration) -> Option<(Window, bool)> {
     let new = |window: &&Window| !before.contains_key(&window.id);
@@ -203,7 +215,16 @@ impl Task for Start {
         self.check_target(call)?;
         let before = call.platform().windows()?.into_iter().map(|window| (window.id, (window.title, window.focused))).collect();
         call.check()?;
-        let pid = call.platform().launch(&Launch { app: self.app, args: self.args, cwd: self.cwd })?;
+        let launch = Launch { app: self.app, args: self.args, cwd: self.cwd };
+        let pid = if self.admin {
+            let started = starter(call)?(&launch)?;
+            // Only the name: arguments and folders can say more than a log should keep.
+            let name = launch.app.rsplit(['\\', '/']).next();
+            call.hub.log(json!({ "session": call.session.short_id(), "event": "started-as-administrator", "app": name }));
+            started
+        } else {
+            call.platform().launch(&launch)?
+        };
         call.wait(TO_START, |time| wait_for_window(call, &before, pid, time))
     }
 }

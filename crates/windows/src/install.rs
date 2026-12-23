@@ -3,7 +3,7 @@
 use std::any::Any;
 use std::ffi::c_void;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, Write};
 use std::net::IpAddr;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
@@ -18,38 +18,36 @@ use serde_json::json;
 use windows::Media::Ocr::OcrEngine;
 use windows::Win32::Foundation::*;
 use windows::Win32::Globalization::GetUserDefaultUILanguage;
-use windows::Win32::Security::Authorization::{
-    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
-};
+use windows::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
 use windows::Win32::Security::Cryptography::{CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData};
-use windows::Win32::Security::{
-    GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_ELEVATION, TOKEN_INFORMATION_CLASS, TOKEN_QUERY, TOKEN_USER,
-    TokenElevation, TokenUser,
+use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY};
+use windows::Win32::Storage::FileSystem::{
+    FILE_NAME_NORMALIZED, FILE_SHARE_DELETE, FILE_SHARE_MODE, FILE_SHARE_READ, GetFinalPathNameByHandleW,
 };
-use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
 use windows::Win32::System::JobObjects::*;
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Registry::*;
-use windows::Win32::System::RemoteDesktop::{WTS_PROCESS_INFOW, WTSEnumerateProcessesW, WTSFreeMemory};
 use windows::Win32::System::TaskScheduler::*;
 use windows::Win32::System::Threading::*;
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::Shell::{CommandLineToArgvW, FOLDERID_LocalAppData};
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{BOOL, BSTR, HRESULT, HSTRING, Owned, PCWSTR, PWSTR, w};
+use windows::core::{BOOL, BSTR, HRESULT, HSTRING, Owned, PCWSTR, w};
+use zerzura_core::admin::{Elevated, Turns, as_administrator, as_usual, is_usual};
 use zerzura_core::config::Config;
-use zerzura_core::consent::Seal;
-use zerzura_core::install::{self, Entry, Finished, PROGRAM, Pick, Process, Reply, Restarts, Setup, System, TIME_TO_PICK};
+use zerzura_core::consent::{Choice, Seal};
+use zerzura_core::install::{self, Entry, Finished, Held, PROGRAM, Pick, Process, Reply, Setup, System, TIME_TO_PICK, Which};
 use zerzura_core::log::Log;
 use zerzura_core::platform::FileId;
-use zerzura_core::update::{Installer, Updates, fetch};
+use zerzura_core::session::OpenWindow;
+use zerzura_core::update::{Installer, Updates, fetch, fingerprint};
 use zerzura_core::{Error, ErrorKind, Result, server};
 
-use crate::files::known_folder;
-use crate::remote::command_line;
-use crate::{apps, refused};
+use crate::files::{exact_id, known_folder};
+use crate::remote::{command_line, programs};
+use crate::{admin, apps, refused, rules};
 
 /// Shows no window, not even for a moment.
 const NO_WINDOW: u32 = CREATE_NO_WINDOW.0;
@@ -59,7 +57,11 @@ const LOOK_AGAIN: Duration = Duration::from_millis(100);
 pub fn setup(version: &str) -> Result<Setup> {
     let folder = known_folder(&FOLDERID_LocalAppData)
         .map_err(|e| Error::new(ErrorKind::Failed, format!("Windows does not tell where the programs of this user belong: {e}.")))?;
-    Ok(Setup::new(folder.join("Zerzura"), "Zerzura", version))
+    let setup = Setup::new(folder.join("Zerzura"), "Zerzura", version);
+    Ok(match admin::closed_folder() {
+        Some(closed) => setup.closed_in(closed),
+        None => setup,
+    })
 }
 
 /// Only commands reach what is kept there, and no tool can write it.
@@ -111,33 +113,9 @@ impl Seal for UserSeal {
 
     /// The number of the account. Its name can be given to another one.
     fn user(&self) -> Result<String> {
-        let ask = || unsafe {
-            // The number itself lies behind the answer, in the same memory.
-            let answer = about_me(TokenUser, [0usize; 64])?;
-            let mut text = PWSTR::null();
-            ConvertSidToStringSidW((*answer.as_ptr().cast::<TOKEN_USER>()).User.Sid, &mut text)?;
-            let user = text.to_hstring().to_string_lossy();
-            LocalFree(Some(HLOCAL(text.0.cast())));
-            Ok(user)
-        };
+        let ask = || admin::user_of(*admin::token_of(unsafe { GetCurrentProcess() }, TOKEN_QUERY)?);
         ask().map_err(|e| refused("Windows does not tell who is signed in.", e))
     }
-}
-
-/// What Windows knows about the rights of this program. `answer` must have room for it.
-unsafe fn about_me<T: Copy>(what: TOKEN_INFORMATION_CLASS, mut answer: T) -> windows::core::Result<T> {
-    unsafe {
-        let mut token = HANDLE::default();
-        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)?;
-        let token = Owned::new(token);
-        GetTokenInformation(*token, what, Some((&raw mut answer).cast()), size_of::<T>() as u32, &mut 0)?;
-    }
-    Ok(answer)
-}
-
-/// Whether the user started this program as administrator.
-fn as_administrator() -> bool {
-    unsafe { about_me(TokenElevation, TOKEN_ELEVATION::default()) }.is_ok_and(|rights| rights.TokenIsElevated != 0)
 }
 
 type Blob = CRYPT_INTEGER_BLOB;
@@ -165,19 +143,22 @@ fn milliseconds(time: Duration) -> u32 {
     time.as_millis().try_into().unwrap_or(INFINITE)
 }
 
-/// Lets every program of this user in, with or without administrator rights. Otherwise what an administrator makes is
-/// closed to the server, which never has these rights.
-struct ForTheUser(PSECURITY_DESCRIPTOR);
+/// Who may do what with something new, in the language of Windows for that.
+pub(crate) struct Descriptor(PSECURITY_DESCRIPTOR);
 
-impl ForTheUser {
-    fn new() -> Result<Self> {
-        let rights = HSTRING::from(format!("D:(A;;GA;;;{})(A;;GA;;;BA)(A;;GA;;;SY)S:(ML;;NW;;;ME)", UserSeal.user()?));
+impl Descriptor {
+    pub fn new(rights: &str) -> Result<Self> {
         let mut result = PSECURITY_DESCRIPTOR::default();
-        unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(&rights, SDDL_REVISION_1, &mut result, None) }
-            .map_err(|e| refused("Could not say who may use a lock.", e))?;
+        unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(&HSTRING::from(rights), SDDL_REVISION_1, &mut result, None) }
+            .map_err(|e| refused("Could not say who may use something.", e))?;
         Ok(Self(result))
     }
-    fn attributes(&self) -> SECURITY_ATTRIBUTES {
+    /// Lets every program of this user in, with or without administrator rights. Otherwise what an administrator makes is
+    /// closed to the programs that have only the usual ones.
+    fn for_the_user() -> Result<Self> {
+        Self::new(&format!("D:(A;;GA;;;{})(A;;GA;;;BA)(A;;GA;;;SY)S:(ML;;NW;;;ME)", UserSeal.user()?))
+    }
+    pub fn attributes(&self) -> SECURITY_ATTRIBUTES {
         SECURITY_ATTRIBUTES {
             nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
             lpSecurityDescriptor: self.0.0,
@@ -186,33 +167,43 @@ impl ForTheUser {
     }
 }
 
-impl Drop for ForTheUser {
+impl Drop for Descriptor {
     fn drop(&mut self) {
         unsafe { LocalFree(Some(HLOCAL(self.0.0))) };
     }
 }
 
 /// Held by one program at a time, and free again when that one dies.
-struct Lock(Owned<HANDLE>);
+pub(crate) struct Lock(Owned<HANDLE>);
 
 impl Lock {
-    fn new(purpose: &str, root: &Path) -> Result<Self> {
+    pub fn new(purpose: &str, root: &Path) -> Result<Self> {
         // Must stay the same in every version. A name can have 260 characters, and only one backslash.
         let place = root.display().to_string().replace('\\', "/").to_lowercase();
         let start = place.char_indices().rev().nth(199).map_or(0, |(at, _)| at);
         let name = HSTRING::from(format!(r"Local\Zerzura {purpose} {}", &place[start..]));
-        let rights = ForTheUser::new()?;
+        let rights = Descriptor::for_the_user()?;
         // Asking for more would fail when it was made by a program with administrator rights.
         let access = SYNCHRONIZATION_SYNCHRONIZE.0 | MUTEX_MODIFY_STATE.0;
         let lock = unsafe { CreateMutexExW(Some(&rights.attributes()), &name, 0, access) };
         let lock = lock.map_err(|e| refused("Could not make a lock.", e))?;
         Ok(Self(unsafe { Owned::new(lock) }))
     }
-    fn take(&self, patience: Duration) -> bool {
+    pub fn take(&self, patience: Duration) -> bool {
         matches!(unsafe { WaitForSingleObject(*self.0, milliseconds(patience)) }, WAIT_OBJECT_0 | WAIT_ABANDONED)
     }
-    fn free(&self) {
+    pub fn free(&self) {
         let _ = unsafe { ReleaseMutex(*self.0) };
+    }
+    pub fn is_held(&self) -> bool {
+        let is_free = self.take(Duration::ZERO);
+        if is_free {
+            self.free();
+        }
+        !is_free
+    }
+    pub fn handle(&self) -> HANDLE {
+        *self.0
     }
 }
 
@@ -228,7 +219,7 @@ impl Signal {
         format!(r"Local\Zerzura {what} {pid}").into()
     }
     fn new(what: &str, stays: bool) -> Result<Self> {
-        let rights = ForTheUser::new()?;
+        let rights = Descriptor::for_the_user()?;
         let event = unsafe { CreateEventW(Some(&rights.attributes()), stays, false, &Self::name(what, std::process::id())) };
         Ok(Self(unsafe { Owned::new(event.map_err(|e| refused("Could not make a signal.", e))?) }))
     }
@@ -251,8 +242,11 @@ impl Ending {
     pub fn wait(&self) {
         let _ = unsafe { WaitForSingleObject(*self.0.0, INFINITE) };
     }
+    pub(crate) fn is_given(&self) -> bool {
+        unsafe { WaitForSingleObject(*self.0.0, 0) == WAIT_OBJECT_0 }
+    }
     /// What comes first: the end, `other`, or neither of them within `time`.
-    fn or(&self, other: HANDLE, time: Duration) -> First {
+    pub(crate) fn or(&self, other: HANDLE, time: Duration) -> First {
         match unsafe { WaitForMultipleObjects(&[*self.0.0, other], false, milliseconds(time)) } {
             WAIT_OBJECT_0 => First::End,
             WAIT_TIMEOUT => First::Nothing,
@@ -262,7 +256,7 @@ impl Ending {
 }
 
 #[derive(PartialEq, Eq)]
-enum First {
+pub(crate) enum First {
     End,
     Other,
     Nothing,
@@ -285,10 +279,19 @@ impl Computer {
 
 /// See [`step_aside`]. One that still runs stays.
 fn remove_what_stepped_aside(root: &Path) {
-    let files = [std::env::temp_dir(), root.into()].into_iter().filter_map(|folder| fs::read_dir(folder).ok()).flatten().flatten();
     let is_one = |name: &str| name.strip_prefix(ASIDE_START).and_then(|name| name.strip_suffix(ASIDE_END)?.parse::<u32>().ok()).is_some();
-    for file in files.filter(|file| file.file_name().to_str().is_some_and(is_one)) {
-        let _ = fs::remove_file(file.path());
+    let clean = |folder: PathBuf| {
+        let files = fs::read_dir(folder).into_iter().flatten().flatten();
+        for file in files.filter(|file| file.file_name().to_str().is_some_and(is_one)) {
+            let _ = fs::remove_file(file.path());
+        }
+    };
+    if admin::is_administrator() {
+        as_administrator(|| clean(admin::temporary_folder()));
+    }
+    // What the user can change is no place to remove something with more rights than they have.
+    if !admin::has_more_than_usual() {
+        [std::env::temp_dir(), root.into()].into_iter().for_each(clean);
     }
 }
 
@@ -304,15 +307,95 @@ fn patiently<T>(mut work: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     }
 }
 
-/// Copies the contents only, not the mark that a file came from the internet, and waits until they are on the disk.
+/// See [`copy_open`].
 fn copy(from: &Path, to: &Path) -> io::Result<()> {
-    let mut from = File::open(from)?;
+    // Otherwise a link could lead to what only administrators may read, and the copy would show it to everybody.
+    copy_open(&as_usual(|| File::open(from))?, to)
+}
+
+/// Copies the contents only, not the mark that a file came from the internet, and waits until they are on the disk.
+fn copy_open(mut from: &File, to: &Path) -> io::Result<()> {
     if let Some(folder) = to.parent() {
         fs::create_dir_all(folder)?;
     }
     let mut to = File::create(to)?;
     io::copy(&mut from, &mut to)?;
     to.sync_all()
+}
+
+/// Others can still read it, but nobody can change, move or replace it for as long as it is open.
+fn open_for_reading(file: &Path) -> io::Result<File> {
+    OpenOptions::new().read(true).share_mode(FILE_SHARE_READ.0).open(file)
+}
+
+/// An open program that others can still read, but nobody can change, move or replace. What is done with it is done with
+/// this open file. A path only counts once it was seen to lead back to it: see [`Kept::place`].
+pub(crate) struct Kept {
+    file: File,
+    id: FileId,
+    share: FILE_SHARE_MODE,
+}
+
+impl Kept {
+    fn open(program: Which) -> io::Result<Self> {
+        match program {
+            Which::Running => Self::running(),
+            Which::At(file) => Self::with(file, FILE_SHARE_READ),
+            Which::Closed(file) => Self::with(file, FILE_SHARE_READ | FILE_SHARE_DELETE),
+        }
+    }
+
+    fn with(file: &Path, share: FILE_SHARE_MODE) -> io::Result<Self> {
+        let file = OpenOptions::new().read(true).share_mode(share.0).open(file)?;
+        Ok(Self { id: exact_id(&file)?, file, share })
+    }
+
+    /// The file that this program was started from. Windows knows where it is now, also when it was moved and another
+    /// one put in its place.
+    fn running() -> io::Result<Self> {
+        let place = || exact_path(&apps::image_of(unsafe { GetCurrentProcess() })?);
+        let before = place()?;
+        let kept = Self::with(Path::new(&before), FILE_SHARE_READ)?;
+        // It could have been moved before it was open, but not from here on.
+        if place()? == before && kept.leads_back(&before)? { Ok(kept) } else { Err(moved()) }
+    }
+
+    fn leads_back(&self, path: &str) -> io::Result<bool> {
+        Ok(Self::with(Path::new(path), self.share)?.id == self.id)
+    }
+
+    /// Where it lies, without any link on the way. Windows starts exactly this file from there, for as long as both
+    /// results are kept.
+    pub(crate) fn place(&self) -> io::Result<(String, Self)> {
+        let mut path = vec![0u16; 32 * 1024];
+        let length = unsafe { GetFinalPathNameByHandleW(HANDLE(self.file.as_raw_handle()), &mut path, FILE_NAME_NORMALIZED) } as usize;
+        let path = exact_path(path.get(..length).filter(|path| !path.is_empty()).ok_or_else(io::Error::last_os_error)?)?;
+        let there = Self::with(Path::new(&path), self.share)?;
+        if there.id == self.id { Ok((path, there)) } else { Err(moved()) }
+    }
+
+    /// Whether this program runs from there.
+    pub(crate) fn is_running_from(program: &Path) -> io::Result<bool> {
+        let (me, it) = (Self::running()?, Self::open(Which::Closed(program))?);
+        // A file can have several names, so the place counts too.
+        Ok(me.id == it.id && me.place()?.0 == it.place()?.0)
+    }
+}
+
+fn moved() -> io::Error {
+    io::Error::new(io::ErrorKind::ResourceBusy, "another file took its place just now")
+}
+
+/// The path as text, but only when Windows takes it as it is.
+fn exact_path(path: &[u16]) -> io::Result<String> {
+    let path = String::from_utf16(path).map(|path| rules::everyday_path(&path));
+    // Asks Windows itself too, which knows more names that it changes.
+    let is_kept =
+        |path: &String| rules::is_exact_path(path) && std::path::absolute(path).is_ok_and(|same| same.as_os_str() == path.as_str());
+    path.ok().filter(is_kept).ok_or_else(|| {
+        let text = "Windows would change the name of its folder on the way, or it is not on a disk of this computer";
+        io::Error::new(io::ErrorKind::InvalidFilename, text)
+    })
 }
 
 fn beside(file: &Path, end: &str) -> PathBuf {
@@ -342,11 +425,12 @@ fn step_aside(folder: &Path) -> io::Result<()> {
     let (copied, near) = (beside(&me, ".new"), folder.with_file_name(&name));
     copy(&me, &copied)?;
     // A file can only move on its own disk, and the folder for temporary files may be on another one.
-    let aside = [std::env::temp_dir().join(name), near].into_iter().find(|aside| fs::rename(&me, aside).is_ok());
+    let aside = [admin::temporary_folder().join(name), near].into_iter().find(|aside| fs::rename(&me, aside).is_ok());
     let Some(aside) = aside else {
         let _ = fs::remove_file(copied);
         return Err(io::Error::new(io::ErrorKind::ResourceBusy, "this program runs from there and could not be moved"));
     };
+    admin::remove_later(&aside);
     let _ = ASIDE.set(aside);
     patiently(|| fs::rename(&copied, &me))
 }
@@ -426,6 +510,13 @@ impl System for Computer {
             done => done,
         }
     }
+    fn remove_empty(&self, folder: &Path) -> io::Result<()> {
+        let is_in_use = || fs::read_dir(folder).is_ok_and(|mut files| files.next().is_some());
+        patiently(|| match fs::remove_dir(folder) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound || is_in_use() => Ok(()),
+            done => done,
+        })
+    }
     fn remove_others(&self, file: &Path) -> io::Result<()> {
         let Some(folder) = file.parent() else { return Ok(()) };
         for other in fs::read_dir(folder)? {
@@ -442,14 +533,14 @@ impl System for Computer {
 
     fn task(&self, name: &str) -> Result<Option<String>> {
         let read = || unsafe { tasks()?.GetTask(&BSTR::from(name))?.Xml() };
-        unless_missing(read())
+        unless_missing(as_administrator(read))
             .map(|xml| xml.map(|xml| String::from_utf16_lossy(&xml)))
             .map_err(|e| refused("Could not look at the task.", e))
     }
     fn set_task(&self, name: &str, definition: &str) -> Result<()> {
         let (name, definition, none) = (BSTR::from(name), BSTR::from(definition), VARIANT::default());
         // Without this, only an administrator could change what an administrator made, so no update would work.
-        let rights = if as_administrator() {
+        let rights = if admin::is_administrator() {
             VARIANT::from(BSTR::from(format!("D:(A;;FA;;;{})(A;;FA;;;BA)(A;;FA;;;SY)", self.user()?)))
         } else {
             VARIANT::default()
@@ -457,11 +548,11 @@ impl System for Computer {
         let set = || unsafe {
             tasks()?.RegisterTask(&name, &definition, TASK_CREATE_OR_UPDATE.0, &none, &none, TASK_LOGON_INTERACTIVE_TOKEN, &rights)
         };
-        set().map(drop).map_err(|e| refused("Could not make the task that starts Zerzura when you sign in.", e))
+        as_administrator(set).map(drop).map_err(|e| refused("Could not make the task that starts Zerzura when you sign in.", e))
     }
     fn remove_task(&self, name: &str) -> Result<()> {
         let remove = || unsafe { tasks()?.DeleteTask(&BSTR::from(name), 0) };
-        unless_missing(remove()).map(drop).map_err(|e| refused("Could not remove the task that starts Zerzura.", e))
+        unless_missing(as_administrator(remove)).map(drop).map_err(|e| refused("Could not remove the task that starts Zerzura.", e))
     }
     fn start_task(&self, name: &str) -> Result<()> {
         let start = || unsafe {
@@ -473,12 +564,15 @@ impl System for Computer {
             }
             task.Run(&VARIANT::default())
         };
-        start().map(drop).map_err(|e| refused("Could not start the task that starts Zerzura.", e))
+        as_administrator(start).map(drop).map_err(|e| refused("Could not start the task that starts Zerzura.", e))
     }
 
     fn processes(&self) -> Result<Vec<Process>> {
-        let pids = pids().map_err(|e| refused("Windows does not tell which programs are running.", e))?;
-        Ok(pids.into_iter().filter(|pid| *pid != std::process::id()).filter_map(look_at).collect())
+        as_administrator(|| {
+            let pids =
+                programs(|program| program.ProcessId).map_err(|e| refused("Windows does not tell which programs are running.", e))?;
+            Ok(pids.into_iter().filter(|pid| *pid != std::process::id()).filter_map(look_at).collect())
+        })
     }
     fn ask_to_end(&self, pid: u32) -> bool {
         Signal::give(Signal::END, pid)
@@ -491,7 +585,7 @@ impl System for Computer {
             let process = Owned::new(OpenProcess(PROCESS_TERMINATE, false, pid)?);
             TerminateProcess(*process, 1)
         };
-        match end() {
+        match as_administrator(end) {
             // It is gone already.
             Err(e) if e.code() == ERROR_INVALID_PARAMETER.to_hresult() => Ok(()),
             done => done.map_err(|e| refused("Could not end a program.", e)),
@@ -555,6 +649,50 @@ impl System for Computer {
     fn sleep(&self, time: Duration) {
         thread::sleep(time);
     }
+
+    fn choice(&self, settings: &Path) -> Choice {
+        Choice::read(settings, self)
+    }
+    fn is_administrator(&self) -> bool {
+        admin::is_administrator()
+    }
+    fn can_be_administrator(&self) -> bool {
+        // Not from a program that could not find the usual rights: see `admin::before_a_change`.
+        admin::can_be_administrator() && !admin::has_more_than_usual()
+    }
+    fn hold_program(&self, program: Which) -> io::Result<Held> {
+        let kept = Kept::open(program)?;
+        Ok(Held { sha256: fingerprint(&mut &kept.file)?, file: Box::new(kept) })
+    }
+    fn copy_held(&self, program: &Held, to: &Path) -> io::Result<()> {
+        let mut file = &program.file.downcast_ref::<Kept>().ok_or(io::ErrorKind::InvalidInput)?.file;
+        file.rewind()?;
+        copy_open(file, to)
+    }
+    fn elevate(&self, program: &Held, command: &str) -> Result<Elevated> {
+        let missing = || Error::new(ErrorKind::Failed, "The program is not open, so it gets no administrator rights. Nothing was changed.");
+        admin::elevate(program.file.downcast_ref().ok_or_else(missing)?, command)
+    }
+    fn rights(&self, path: &Path) -> Result<String> {
+        admin::rights_of(path)
+    }
+    fn task_rights(&self, name: &str) -> Result<String> {
+        /// The owner, and who may do what.
+        const PARTS: i32 = 5;
+        let read = || unsafe { tasks()?.GetTask(&BSTR::from(name))?.GetSecurityDescriptor(PARTS) };
+        as_administrator(read).map(|text| String::from_utf16_lossy(&text)).map_err(|e| refused("Could not see who may change the task.", e))
+    }
+    fn make_closed_folder(&self, folder: &Path) -> Result<()> {
+        admin::make_closed_folder(folder)
+    }
+    fn set_closed_task(&self, name: &str, definition: &str) -> Result<()> {
+        let (name, definition, none) = (BSTR::from(name), BSTR::from(definition), VARIANT::default());
+        let rights = VARIANT::from(BSTR::from(admin::closed_task(&self.user()?)));
+        // Only a new one, because the owner of an old one stays.
+        let how = TASK_CREATE.0 | TASK_DONT_ADD_PRINCIPAL_ACE.0;
+        let set = || unsafe { tasks()?.RegisterTask(&name, &definition, how, &none, &none, TASK_LOGON_INTERACTIVE_TOKEN, &rights) };
+        as_administrator(set).map(drop).map_err(|e| refused("Could not make the task that starts Zerzura as administrator.", e))
+    }
 }
 
 /// The addresses where this program waits for others.
@@ -601,19 +739,6 @@ fn unless_missing<T>(result: windows::core::Result<T>) -> windows::core::Result<
     match result {
         Err(e) if e.code() == ERROR_FILE_NOT_FOUND.to_hresult() => Ok(None),
         result => result.map(Some),
-    }
-}
-
-fn pids() -> windows::core::Result<Vec<u32>> {
-    let (mut list, mut count) = (std::ptr::null_mut::<WTS_PROCESS_INFOW>(), 0);
-    unsafe {
-        WTSEnumerateProcessesW(None, 0, 1, &mut list, &mut count)?;
-        if list.is_null() {
-            return Ok(Vec::new());
-        }
-        let pids = std::slice::from_raw_parts(list, count as usize).iter().map(|process| process.ProcessId).collect();
-        WTSFreeMemory(list.cast());
-        Ok(pids)
     }
 }
 
@@ -729,11 +854,29 @@ pub fn reads_pictures() -> bool {
     OcrEngine::AvailableRecognizerLanguages().and_then(|languages| languages.Size()).is_ok_and(|count| count > 0)
 }
 
+/// Whether this program is the one that is installed.
+fn is_installed(setup: &Setup) -> bool {
+    let Ok(me) = std::env::current_exe().and_then(fs::canonicalize) else { return false };
+    let is_me = |program: PathBuf| fs::canonicalize(program).is_ok_and(|program| program == me);
+    is_me(setup.program()) || setup.closed_program().is_some_and(is_me)
+}
+
+/// Opens the window in which the user chooses the mode, in a program of its own, because the server ends before it
+/// shows. Only for the server that is installed: the choice would not count for any other one.
+pub fn mode_window(setup: &Setup, settings: &Path) -> Option<OpenWindow> {
+    let is_ours = is_installed(setup) && fs::canonicalize(settings).ok()? == fs::canonicalize(setup.settings()).ok()?;
+    let program = setup.program();
+    let open = move || {
+        start_with_usual_rights(&program, &["mode"])
+            .map_err(|e| Error::new(ErrorKind::Failed, format!("Could not start {}: {e}. No window was opened.", program.display())))
+    };
+    is_ours.then(|| Box::new(open) as OpenWindow)
+}
+
 /// Offers newer versions, when there is a folder where they appear. Only for the program that is installed: another copy
 /// would replace something else than itself.
 pub fn updates(setup: &Setup) -> Option<Updates> {
-    let same = |path: &Path| fs::canonicalize(path).ok();
-    if same(&std::env::current_exe().ok()?)? != same(&setup.program())? {
+    if !is_installed(setup) {
         return None;
     }
     let settings = install::read_settings(&setup.settings()).ok()?;
@@ -747,10 +890,10 @@ struct Next {
 
 impl Installer for Next {
     fn start(&self, program: &Path, sha256: &str) -> Result<()> {
-        // Others can still read it, but nobody can change it before it runs.
-        let open = |path: &Path| OpenOptions::new().read(true).share_mode(FILE_SHARE_READ.0).open(path);
-        let checked = fetch(program, &self.to, sha256, open)?;
-        let started = in_background(&self.to, &["install", "--quiet"]);
+        let checked = fetch(program, &self.to, sha256, open_for_reading)?;
+        // Where the new version comes from is up to everybody who can change the settings, so it never gets more than the
+        // usual rights. It asks the user again before the assistant can have others.
+        let started = start_with_usual_rights(&self.to, &["install", "--quiet"]);
         drop(checked);
         started.map_err(|e| Error::new(ErrorKind::Failed, format!("Could not start the new version: {e}.")))
     }
@@ -796,25 +939,44 @@ pub fn keep(settings: &Path, setup: Option<&Setup>) -> Result<()> {
     let log = Log::new(Config::load(settings).ok().and_then(|config| config.log_file));
     let job = Job::new().map_err(|e| refused("Could not prepare to watch over the server.", e))?;
     let mut last = setup.map(LastInstallation::new).transpose()?;
-    let mut restarts = Restarts::default();
+    let other = setup.map(admin::Other::new).transpose()?.flatten();
+    let mut turns = Turns::default();
     // Whoever installs it waits for the first start. Any other one waits until they are done.
     let mut is_first = true;
     // While it is being installed or changed, whoever does that decides how it goes on.
-    let is_ours_alone = || {
-        let is_free = installing.take(Duration::ZERO);
-        if is_free {
-            installing.free();
-        }
-        is_free
-    };
+    let is_ours_alone = || !installing.is_held();
     loop {
         if !is_first && ending.or(*installing.0, Duration::MAX) == First::End {
             return Ok(());
         }
         let started = Instant::now();
+        let is_held = !std::mem::take(&mut is_first);
+        // Whoever installs something puts the usual server in its place, and looks at the other one afterwards.
+        let is_installing = last.as_ref().is_some_and(|last| last.left.is_some()) || !(is_held || is_ours_alone());
+        let may_start = turns.next_may_be_administrator() && !is_installing;
+        if let Some(other) = other.as_ref().filter(|_| may_start) {
+            match other.start() {
+                Ok(true) => {
+                    if is_held {
+                        installing.free();
+                    }
+                    let Some(served) = other.wait(&ending) else { return Ok(()) };
+                    if is_ours_alone() {
+                        let pause = turns.administrator_ended(served);
+                        log.write(json!({ "event": "server-ended", "administrator": true, "starts_again_in": pause.as_secs() }));
+                        if ending.or(*waking.0, pause) == First::End {
+                            return Ok(());
+                        }
+                    }
+                    continue;
+                }
+                Ok(false) => {}
+                Err(reason) => log.write(json!({ "event": "no-administrator", "reason": reason })),
+            }
+        }
         let mut gave_up = false;
         let child = start_server(settings);
-        if !std::mem::take(&mut is_first) {
+        if is_held {
             installing.free();
         }
         let (code, reason) = match child {
@@ -849,7 +1011,7 @@ pub fn keep(settings: &Path, setup: Option<&Setup>) -> Result<()> {
         let ended_well = code == Some(0) && !gave_up;
         let pause = (is_ours_alone && !ended_well).then(|| match &last {
             Some(last) if last.can_go_back() => LastInstallation::PAUSE,
-            _ => restarts.after(started.elapsed()),
+            _ => turns.usual_ended(started.elapsed()),
         });
         if !ended_well {
             let starts_again_in = pause.map(|pause| pause.as_secs());
@@ -921,6 +1083,14 @@ pub fn finish(setup: &Setup) -> Result<Finished> {
         Err(e) => json!({ "event": "finished-installation", "error": e.message }),
     });
     result
+}
+
+/// None of the arguments may hold a space.
+fn start_with_usual_rights(program: &Path, args: &[&str]) -> io::Result<()> {
+    if is_usual() {
+        return admin::start_as_usual(program, &args.join(" "), STARTUPINFOW::default()).map_err(io::Error::from);
+    }
+    in_background(program, args)
 }
 
 fn in_background(program: &Path, args: &[&str]) -> io::Result<()> {

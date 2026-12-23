@@ -21,7 +21,7 @@ use crate::log::Log;
 use crate::platform::{Audience, Film, Happening, MouseButton, Platform, Point, Press, Recording, Rect, View, WindowId};
 use crate::presence::Keep;
 use crate::session::Session;
-use crate::{Cancel, Error, ErrorKind, Result, lock};
+use crate::{Cancel, Error, ErrorKind, Result, admin, lock};
 
 pub const PICTURES_PER_SECOND: u64 = 30;
 pub const LONGEST: Duration = Duration::from_secs(30 * 60);
@@ -301,6 +301,7 @@ impl Place {
         let end = || films.end(Some(&session.id), if session.is_stopped() { Why::Stopped } else { Why::Cancelled });
         let (tell, told) = mpsc::channel();
         thread::spawn(move || {
+            admin::usual_from_here_on();
             let mut tell = Some(tell);
             let result = record(&self.films, &stage, &order, &mut tell);
             let (why, saved) = match &result {

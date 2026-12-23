@@ -24,6 +24,7 @@ mod ask;
 mod batch;
 mod files;
 mod look;
+mod mode;
 mod picture;
 mod read;
 mod recipe;
@@ -60,6 +61,7 @@ pub fn all() -> Vec<Group> {
         batch::group(),
         recipe::group(),
         ask::group(),
+        mode::group(),
     ]
 }
 

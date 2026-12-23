@@ -156,6 +156,9 @@ impl System for Computer<'_> {
     fn rename(&self, _: &Path, _: &Path) -> io::Result<()> {
         unreachable!()
     }
+    fn remove_empty(&self, _: &Path) -> io::Result<()> {
+        unreachable!()
+    }
     fn remove_others(&self, _: &Path) -> io::Result<()> {
         unreachable!()
     }

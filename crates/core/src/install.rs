@@ -17,8 +17,9 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::admin::{self, Elevated};
 use crate::config::Token;
-use crate::consent::{self, Seal};
+use crate::consent::{self, Choice, Seal};
 use crate::mode::Mode;
 use crate::platform::FileId;
 use crate::strings::Strings;
@@ -59,11 +60,14 @@ pub struct Setup {
     pub version: String,
     /// How long a server that was just started gets to answer.
     pub patience: Duration,
+    /// Where only administrators can change something. See [`admin`].
+    pub closed: Option<PathBuf>,
 }
 
 impl Setup {
     pub fn new(root: PathBuf, name: &str, version: &str) -> Self {
-        Self { real: files::real_place(&root), root, name: name.into(), version: version.into(), patience: Duration::from_secs(20) }
+        let patience = Duration::from_secs(20);
+        Self { real: files::real_place(&root), root, name: name.into(), version: version.into(), patience, closed: None }
     }
     pub fn app(&self) -> PathBuf {
         self.root.join("app")
@@ -107,7 +111,7 @@ impl Setup {
     /// Whether a running program belongs to this installation. Its name says nothing: what counts is where it lies.
     fn owns(&self, process: &Process) -> bool {
         let lies_in = |path: &str, name: &str| [&self.root, &self.real].iter().any(|root| lies_in(path, &root.join(name)));
-        if ["app", "app-old", "app-new", "update"].iter().any(|name| lies_in(&process.program, name)) {
+        if ["app", "app-old", "app-new", "update"].iter().any(|name| lies_in(&process.program, name)) || self.has_rights(process) {
             return true;
         }
         // The first version was a script, run by programs that belong to others.
@@ -128,13 +132,24 @@ impl Setup {
 
     /// Starts when the user signs in, with their usual rights, for as long as they stay.
     fn starts(user: &str, program: &str, arguments: &str) -> String {
+        Self::definition(user, program, arguments, false)
+    }
+
+    /// As administrator, it only starts when it is asked to.
+    pub(crate) fn definition(user: &str, program: &str, arguments: &str, as_administrator: bool) -> String {
         let [user, program, arguments] = [user, program, arguments].map(escaped);
+        let (about, triggers, rights) = if as_administrator {
+            ("Lets Zerzura work with administrator rights, as you allowed.", String::new(), "HighestAvailable")
+        } else {
+            let sign_in = format!("<LogonTrigger><Enabled>true</Enabled><UserId>{user}</UserId></LogonTrigger>");
+            ("Starts Zerzura when you sign in.", sign_in, "LeastPrivilege")
+        };
         format!(
             r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
-  <RegistrationInfo><Description>Starts Zerzura when you sign in.</Description></RegistrationInfo>
-  <Triggers><LogonTrigger><Enabled>true</Enabled><UserId>{user}</UserId></LogonTrigger></Triggers>
-  <Principals><Principal id="Author"><UserId>{user}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
+  <RegistrationInfo><Description>{about}</Description></RegistrationInfo>
+  <Triggers>{triggers}</Triggers>
+  <Principals><Principal id="Author"><UserId>{user}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>{rights}</RunLevel></Principal></Principals>
   <Settings>
     <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
     <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
@@ -166,7 +181,7 @@ fn plain(path: &str) -> String {
     path.strip_prefix(r"\\?\").unwrap_or(path).replace('\\', "/").to_lowercase()
 }
 
-fn lies_in(path: &str, folder: &Path) -> bool {
+pub(crate) fn lies_in(path: &str, folder: &Path) -> bool {
     plain(path).strip_prefix(&plain(&folder.display().to_string())).is_some_and(|rest| rest.starts_with('/'))
 }
 
@@ -238,6 +253,8 @@ pub trait System: Seal {
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()>;
     /// A file, or a folder with everything in it. Fine when there is none.
     fn remove(&self, path: &Path) -> io::Result<()>;
+    /// Removes a folder, unless there is still something in it.
+    fn remove_empty(&self, folder: &Path) -> io::Result<()>;
     /// Removes what lies next to this file.
     fn remove_others(&self, file: &Path) -> io::Result<()>;
     /// Copies a program, or without one the program that is running now. Only returns once the copy is safe on the disk.
@@ -275,6 +292,67 @@ pub trait System: Seal {
     /// Fine when it is not there.
     fn hide_from_apps(&self, name: &str) -> Result<()>;
     fn sleep(&self, time: Duration);
+
+    // The rest is only for administrator rights, which a system without them does not need. See [`admin`].
+
+    /// What counts as the mode right now.
+    fn choice(&self, _settings: &Path) -> Choice {
+        Choice::Safe
+    }
+    fn is_administrator(&self) -> bool {
+        false
+    }
+    /// Whether the user can give these rights to a program.
+    fn can_be_administrator(&self) -> bool {
+        false
+    }
+    fn hold_program(&self, _program: Which) -> io::Result<Held> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+    /// Like [`System::copy`], for exactly this one.
+    fn copy_held(&self, _program: &Held, _to: &Path) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+    /// Lets Windows ask the user whether exactly this one gets these rights. Returns when it has ended.
+    fn elevate(&self, _program: &Held, _command: &str) -> Result<Elevated> {
+        Err(no_rights())
+    }
+    /// Who owns this and who may do what with it. See [`admin::is_closed`].
+    fn rights(&self, _path: &Path) -> Result<String> {
+        Err(no_rights())
+    }
+    fn task_rights(&self, _name: &str) -> Result<String> {
+        Err(no_rights())
+    }
+    /// A new folder that everybody can read and only administrators can change, with all that comes into it.
+    fn make_closed_folder(&self, _folder: &Path) -> Result<()> {
+        Err(no_rights())
+    }
+    /// A new task that this user can start and only administrators can change.
+    fn set_closed_task(&self, _name: &str, _definition: &str) -> Result<()> {
+        Err(no_rights())
+    }
+}
+
+/// A program to hold.
+#[derive(Debug, Clone, Copy)]
+pub enum Which<'a> {
+    /// The one that is running now, wherever its file was moved to.
+    Running,
+    At(&'a Path),
+    /// One that only administrators can change. They still can, because it is going to take itself away.
+    Closed(&'a Path),
+}
+
+/// A program that nobody can change, move or replace until this is dropped.
+pub struct Held {
+    pub sha256: String,
+    /// The open file. A name can lead to another file at any time, and this cannot.
+    pub file: Box<dyn Any>,
+}
+
+fn no_rights() -> Error {
+    Error::new(ErrorKind::Unsupported, "There are no administrator rights here.")
 }
 
 /// What was there before, to put it back.
@@ -311,7 +389,9 @@ pub struct Changed<T> {
 
 /// Returns what did not work afterwards, while the new version is running all the same.
 pub fn install(system: &dyn System, setup: &Setup, wishes: &Wishes) -> Result<Vec<String>> {
-    held(system, || Work { system, setup }.install(wishes))
+    let mut notes = held(system, || Work { system, setup }.install(wishes))?;
+    notes.extend(admin::follow(system, setup));
+    Ok(notes)
 }
 
 /// The key stays, and the settings apart from the mode. Returns what did not work besides.
@@ -321,11 +401,19 @@ pub fn uninstall(system: &dyn System, setup: &Setup) -> Result<Vec<String>> {
 
 /// Asks the user for the mode.
 pub fn change_mode(system: &dyn System, setup: &Setup) -> Result<Changed<Mode>> {
-    Work { system, setup }.change(|work, mut settings| {
+    let work = Work { system, setup };
+    let mut left = None;
+    let mut changed = work.change(|work, mut settings| {
         let mode = work.ask_for_mode(&settings);
         mode.map_or(Ok(()), |mode| work.save_mode(&mut settings, mode))?;
+        if mode == Some(Mode::Safe) {
+            // While nobody else can start the copy with administrator rights, which would take itself away at the same time.
+            left = work.clear_away().err();
+        }
         Ok(mode)
-    })
+    })?;
+    changed.not_back = changed.not_back.or(left);
+    Ok(changed)
 }
 
 /// Asks the user whether Zerzura may keep the secrets in this folder from now on, or none anymore. Returns the files that
@@ -373,11 +461,11 @@ fn held<T>(system: &dyn System, work: impl FnOnce() -> Result<T>) -> Result<T> {
     result
 }
 
-fn failed(what: impl Display, path: &Path, error: &io::Error) -> Error {
+pub(crate) fn failed(what: impl Display, path: &Path, error: &io::Error) -> Error {
     Error::new(ErrorKind::Failed, format!("{what} {}: {error}.", path.display()))
 }
 
-fn text<'a>(settings: &'a Settings, name: &str) -> Option<&'a str> {
+pub(crate) fn text<'a>(settings: &'a Settings, name: &str) -> Option<&'a str> {
     settings.get(name).and_then(Value::as_str).filter(|text| !text.is_empty())
 }
 
@@ -390,22 +478,22 @@ fn mode_name(mode: Mode) -> &'static str {
 }
 
 /// Where the server of these settings listens. What is missing is what [`crate::config::Config`] takes for it.
-fn address(settings: &Settings) -> (String, u16) {
+pub(crate) fn address(settings: &Settings) -> (String, u16) {
     let port = settings.get("port").and_then(Value::as_u64).and_then(|port| port.try_into().ok());
     (text(settings, "host").unwrap_or("127.0.0.1").into(), port.unwrap_or(8791))
 }
 
-struct Work<'a> {
-    system: &'a dyn System,
-    setup: &'a Setup,
+pub(crate) struct Work<'a> {
+    pub(crate) system: &'a dyn System,
+    pub(crate) setup: &'a Setup,
 }
 
 impl Work<'_> {
-    fn write(&self, file: &Path, contents: &[u8]) -> Result<()> {
+    pub(crate) fn write(&self, file: &Path, contents: &[u8]) -> Result<()> {
         self.system.write(file, contents).map_err(|e| failed("Could not write", file, &e))
     }
 
-    fn remove(&self, path: &Path) -> Result<()> {
+    pub(crate) fn remove(&self, path: &Path) -> Result<()> {
         self.system.remove(path).map_err(|e| failed("Could not remove", path, &e))
     }
 
@@ -421,7 +509,7 @@ impl Work<'_> {
         }
     }
 
-    fn settings(&self) -> Result<Settings> {
+    pub(crate) fn settings(&self) -> Result<Settings> {
         let file = self.setup.settings();
         let Some(text) = self.read(&file)? else { return Ok(Settings::new()) };
         parse_settings(&text).map_err(|e| {
@@ -430,7 +518,7 @@ impl Work<'_> {
         })
     }
 
-    fn write_settings(&self, settings: &Settings) -> Result<()> {
+    pub(crate) fn write_settings(&self, settings: &Settings) -> Result<()> {
         self.write(&self.setup.settings(), as_text(settings)?.as_bytes())
     }
 
@@ -581,7 +669,7 @@ impl Work<'_> {
         Ok(settings)
     }
 
-    fn copy(&self, from: Option<&Path>, to: &Path) -> Result<()> {
+    pub(crate) fn copy(&self, from: Option<&Path>, to: &Path) -> Result<()> {
         self.system.copy(from, to).map_err(|e| failed("Could not copy the program to", to, &e))
     }
 
@@ -663,6 +751,9 @@ impl Work<'_> {
     fn save_mode(&self, settings: &mut Settings, mode: Mode) -> Result<()> {
         self.forget_consent()?;
         settings.insert("mode".into(), mode_name(mode).into());
+        if mode == Mode::Safe {
+            self.forget_wish(settings);
+        }
         self.write_settings(settings)?;
         if mode == Mode::Safe {
             return Ok(());
@@ -705,7 +796,7 @@ impl Work<'_> {
         Ok(Some(originals.into_iter().map(|file| file.path).collect()))
     }
 
-    fn must_be_installed(&self) -> Result<()> {
+    pub(crate) fn must_be_installed(&self) -> Result<()> {
         if self.system.exists(&self.setup.program()) {
             return Ok(());
         }
@@ -713,14 +804,15 @@ impl Work<'_> {
     }
 
     /// Asks and saves while the server is off and nobody else can take its place, so no assistant can answer.
-    fn change<T>(&self, ask: impl FnOnce(&Self, Settings) -> Result<Option<T>>) -> Result<Changed<T>> {
+    pub(crate) fn change<T>(&self, ask: impl FnOnce(&Self, Settings) -> Result<Option<T>>) -> Result<Changed<T>> {
         let mut stopped = None;
         let chosen = held(self.system, || {
             self.finish_last()?;
             self.must_be_installed()?;
             let settings = self.settings()?;
             stopped = Some(settings.clone());
-            let serves = |process: &Process| process.args.get(1).is_some_and(|command| command == "serve");
+            let serves =
+                |process: &Process| process.args.get(1).is_some_and(|command| command == "serve") || self.setup.has_rights(process);
             let used = self.addresses(serves)?;
             self.stop(serves)?;
             let _ports = self.hold_ports(&used, &settings)?;
@@ -772,6 +864,7 @@ impl Work<'_> {
         }
         // Before the program goes, because nobody takes the yes away afterwards.
         let mode = self.forget_mode();
+        let rights = self.clear_away();
         let app = self.remove(&setup.app());
         if app.is_err() && system.exists(&setup.program()) {
             return app.map(|()| Vec::new());
@@ -781,7 +874,7 @@ impl Work<'_> {
         let left = [setup.old_app(), setup.new_app(), setup.launcher(), setup.before()].map(|left| self.remove(&left));
         // This program itself may lie there.
         let _ = system.remove(&setup.update());
-        let done = std::iter::once(app).chain(left).chain([mode, secrets, system.hide_from_apps(&setup.name)]);
+        let done = std::iter::once(app).chain(left).chain([mode, rights, secrets, system.hide_from_apps(&setup.name)]);
         Ok(done.filter_map(|done| Some(done.err()?.message)).collect())
     }
 
@@ -790,7 +883,8 @@ impl Work<'_> {
         self.forget_consent()?;
         // Damaged settings have no mode, and are for the user to repair.
         let Ok(mut settings) = self.settings() else { return Ok(()) };
-        if settings.remove("mode").is_some() { self.write_settings(&settings) } else { Ok(()) }
+        let had_wish = self.forget_wish(&mut settings);
+        if settings.remove("mode").is_some() || had_wish { self.write_settings(&settings) } else { Ok(()) }
     }
 
     /// The new version answers and stays, so a problem is only told from here on.
@@ -868,7 +962,7 @@ impl Work<'_> {
         Ok(answers)
     }
 
-    fn ours(&self, which: impl Fn(&Process) -> bool) -> Result<Vec<Process>> {
+    pub(crate) fn ours(&self, which: impl Fn(&Process) -> bool) -> Result<Vec<Process>> {
         let mut all = self.system.processes()?;
         all.retain(|process| self.setup.owns(process) && which(process));
         Ok(all)
@@ -886,16 +980,21 @@ impl Work<'_> {
             }
             if waited >= TO_BE_GONE {
                 let still = left.iter().map(|process| process.program.as_str()).collect::<Vec<_>>().join(", ");
-                let why = problem.map(|e: Error| format!(" {}", e.message)).unwrap_or_default();
+                let has_rights = left.iter().any(|process| self.setup.has_rights(process)) && !self.system.is_administrator();
+                let advice = if has_rights { " Do this again as administrator, or restart Windows first." } else { "" };
+                let why = problem.map(|e: Error| format!(" {}", e.message)).unwrap_or_default() + advice;
                 return Err(Error::new(ErrorKind::Failed, format!("This is still running and could not be ended: {still}.{why}")));
             }
             for process in left {
-                let first_time = !asked.contains(&process.pid);
-                if first_time {
-                    asked.push(process.pid);
-                }
-                // A server that is asked lets go of the keys and the mouse first.
-                let is_ending = if first_time { self.system.ask_to_end(process.pid) } else { waited < TO_END };
+                // A server that is asked lets go of the keys and the mouse first. One that has only just started may not listen
+                // yet, and is asked again.
+                let is_ending = if asked.contains(&process.pid) {
+                    waited < TO_END
+                } else {
+                    let is_asked = self.system.ask_to_end(process.pid);
+                    asked.extend(is_asked.then_some(process.pid));
+                    is_asked
+                };
                 if !is_ending {
                     problem = self.system.end(process.pid).err().or(problem);
                 }
@@ -906,7 +1005,7 @@ impl Work<'_> {
     }
 
     /// Looks again and again until it is there or [`Setup::patience`] is over.
-    fn patiently(&self, mut is_there: impl FnMut() -> bool) -> bool {
+    pub(crate) fn patiently(&self, mut is_there: impl FnMut() -> bool) -> bool {
         let pause = Duration::from_millis(250);
         let times = self.setup.patience.as_millis() / pause.as_millis();
         (0..=times).any(|time| {
@@ -997,7 +1096,7 @@ impl Restarts {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::cell::{Cell, RefCell};
     use std::collections::{BTreeMap, VecDeque};
     use std::rc::Rc;
@@ -1012,17 +1111,42 @@ mod tests {
 
     /// A computer with files, tasks and programs, on which any step can fail.
     #[derive(Clone, Default)]
-    struct Inside {
-        files: BTreeMap<PathBuf, Vec<u8>>,
-        tasks: BTreeMap<String, String>,
+    pub(crate) struct Inside {
+        pub(crate) files: BTreeMap<PathBuf, Vec<u8>>,
+        pub(crate) tasks: BTreeMap<String, String>,
         running: Vec<Process>,
         apps: BTreeMap<String, String>,
         numbers: BTreeMap<String, String>,
         /// What the program that is running now consists of.
-        me: String,
+        pub(crate) me: String,
+        /// It has administrator rights, or the user can give them to it.
+        pub(crate) is_administrator: bool,
+        pub(crate) can_be_administrator: bool,
+        /// How the user answers Windows, and what they were asked about.
+        pub(crate) declines: bool,
+        pub(crate) elevated: Vec<PathBuf>,
+        /// What nobody can move or remove for as long as the other part is there.
+        holds: Vec<(PathBuf, std::rc::Weak<()>)>,
+        /// What everybody can change, although it should be closed.
+        pub(crate) open: Option<PathBuf>,
+        /// The copy with administrator rights ends at once.
+        pub(crate) refuses: bool,
+        /// Or it does not listen yet when it is first asked to end.
+        pub(crate) is_slow_to_listen: bool,
+        /// When it takes itself away, its folder is still there for a moment after its task.
+        pub(crate) leaves_slowly: bool,
+        is_leaving: bool,
+        /// Windows does not tell about the task with administrator rights.
+        pub(crate) hides_tasks: bool,
+        /// Somebody replaces the program while Windows asks the user.
+        pub(crate) is_swapped: bool,
+        /// What was copied is not what arrives.
+        pub(crate) copies_another: bool,
+        /// The program that got the rights is done, but nobody hears of it.
+        pub(crate) is_cut_off: bool,
         /// Answers for the user, and how often they were asked.
-        picks: VecDeque<Option<usize>>,
-        picked: Vec<Pick>,
+        pub(crate) picks: VecDeque<Option<usize>>,
+        pub(crate) picked: Vec<Pick>,
         port_taken: bool,
         port_held: Rc<Cell<bool>>,
         /// The program that watches over the server waits before it starts it again.
@@ -1032,12 +1156,25 @@ mod tests {
         held: bool,
         slept: Duration,
         next_pid: u32,
-        steps: Vec<String>,
-        fails: Option<usize>,
+        pub(crate) steps: Vec<String>,
+        pub(crate) fails: Option<usize>,
         /// From this step on, nothing works anymore.
-        dies: Option<usize>,
+        pub(crate) dies: Option<usize>,
         /// A server ran when the user was asked, or could have been started.
-        asked_in_the_open: bool,
+        pub(crate) asked_in_the_open: bool,
+    }
+
+    /// An open program, the way the pretend computer has it.
+    struct Open {
+        /// `None` for the one that is running.
+        place: Option<PathBuf>,
+        contents: Vec<u8>,
+        is_closed: bool,
+        _hold: Rc<()>,
+    }
+
+    fn open_one(program: &super::Held) -> &Open {
+        program.file.downcast_ref().unwrap()
     }
 
     struct Held(Rc<Cell<bool>>);
@@ -1047,10 +1184,10 @@ mod tests {
         }
     }
 
-    struct Fake(RefCell<Inside>);
+    pub(crate) struct Fake(RefCell<Inside>);
 
-    fn setup() -> Setup {
-        Setup::new("/apps/Zerzura".into(), "Zerzura", "3.1.0")
+    pub(crate) fn setup() -> Setup {
+        Setup::new("/apps/Zerzura".into(), "Zerzura", "3.1.0").closed_in("/programs/Zerzura".into())
     }
 
     impl Inside {
@@ -1060,13 +1197,13 @@ mod tests {
             let fails = self.fails == Some(number) || self.dies.is_some_and(|dies| number >= dies);
             if fails { Err(format!("{name} fails for this test")) } else { Ok(()) }
         }
-        fn text(&self, file: &Path) -> String {
+        pub(crate) fn text(&self, file: &Path) -> String {
             self.files.get(file).map(|bytes| String::from_utf8_lossy(bytes).into_owned()).unwrap_or_default()
         }
-        fn settings(&self) -> Settings {
+        pub(crate) fn settings(&self) -> Settings {
             parse_settings(&self.text(&setup().settings())).unwrap_or_default()
         }
-        fn has(&self, program: &str, command: &str) -> bool {
+        pub(crate) fn has(&self, program: &str, command: &str) -> bool {
             self.running.iter().any(|process| process.program == program && process.args.get(1).is_some_and(|arg| arg == command))
         }
         fn run(&mut self, args: &[&str]) {
@@ -1079,9 +1216,16 @@ mod tests {
             let setup = setup();
             let program = setup.program().display().to_string();
             let works = self.text(&setup.program()).starts_with("version");
-            if self.has(&program, "keep") && !self.held && !self.pausing && !self.has(&program, "serve") && works {
+            let is_served = self.has(&program, "serve") || self.serves_as_administrator();
+            if self.has(&program, "keep") && !self.held && !self.pausing && !is_served && works {
                 assert!(!self.port_held.get(), "the port is still held");
-                self.run(&[&program, "serve"]);
+                let closed = setup.closed_program().unwrap();
+                if self.files.contains_key(&closed) && (!self.wants_rights() || self.text(&closed) == self.text(&setup.program())) {
+                    self.start(&setup.admin_task());
+                }
+                if !self.serves_as_administrator() {
+                    self.run(&[&program, "serve"]);
+                }
             }
             let script = setup.app().join("server.mjs");
             if self.has("/windows/wscript.exe", "/apps/Zerzura/run.vbs")
@@ -1091,8 +1235,58 @@ mod tests {
                 self.run(&["/node/node.exe", "/apps/Zerzura/app/server.mjs"]);
             }
         }
+        /// What the settings and the file next to them say, as [`admin::is_wanted`] reads it.
+        pub(crate) fn wants_rights(&self) -> bool {
+            admin::is_wished(&self.settings()) && self.choice() == Choice::Bypass
+        }
+        fn choice(&self) -> Choice {
+            let file = setup().settings();
+            let number = self.numbers.get(&file.display().to_string().to_lowercase());
+            let expected = number.map(|number| format!("bypass\nS-1-5-21-7\n{}\n{number}", file.display().to_string().to_lowercase()));
+            let agreed = self.files.get(&consent::file(&file)).and_then(|sealed| SEAL.open(sealed));
+            match self.settings().get("mode").and_then(Value::as_str) {
+                Some("bypass") if agreed.is_some() && agreed == expected => Choice::Bypass,
+                Some("bypass") => Choice::Unapproved,
+                _ => Choice::Safe,
+            }
+        }
+        pub(crate) fn serves_as_administrator(&self) -> bool {
+            self.has(&setup().closed_program().unwrap().display().to_string(), "serve")
+        }
+        fn is_agreed(&self) -> bool {
+            let settings = self.settings();
+            let key = self.text(Path::new(text(&settings, "tokenFile").unwrap()));
+            self.text(&setup().agreed().unwrap()).contains(&admin::terms(&settings, &key).unwrap())
+        }
+        /// The copy with administrator rights serves when it is wanted, and takes itself away when nobody wants it.
+        fn start_as_administrator(&mut self) {
+            let program = setup().closed_program().unwrap();
+            if !self.files.contains_key(&program) || self.refuses || self.serves_as_administrator() {
+                return;
+            }
+            if self.wants_rights() {
+                if !self.port_held.get() && self.is_agreed() {
+                    self.run(&[&program.display().to_string(), "serve"]);
+                }
+            } else if !admin::is_wished(&self.settings()) {
+                self.tasks.remove(&setup().admin_task());
+                self.is_leaving = true;
+                if !self.leaves_slowly {
+                    self.leave();
+                }
+            }
+        }
+        /// The task goes first, and the folder a moment later.
+        fn leave(&mut self) {
+            if std::mem::take(&mut self.is_leaving) {
+                self.files.retain(|file, _| !admin::OURS.iter().any(|ours| file.starts_with(Path::new("/programs/Zerzura").join(ours))));
+            }
+        }
         fn start(&mut self, task: &str) {
             let definition = self.tasks.get(task).cloned().unwrap_or_default();
+            if definition.contains("HighestAvailable") {
+                return self.start_as_administrator();
+            }
             let program = setup().program().display().to_string();
             if definition.contains("run.vbs") {
                 self.run(&["/windows/wscript.exe", "/apps/Zerzura/run.vbs"]);
@@ -1115,6 +1309,8 @@ mod tests {
             });
             if !is_set {
                 None
+            } else if self.serves_as_administrator() {
+                Some(self.text(&setup.closed_program().unwrap()))
             } else if self.has(&program.display().to_string(), "serve") {
                 Some(self.text(&program))
             } else {
@@ -1160,7 +1356,7 @@ mod tests {
         }
 
         /// With this program, one version older.
-        fn with_program(mode: &str) -> Self {
+        pub(crate) fn with_program(mode: &str) -> Self {
             let fake = Self::bare();
             fake.change(|inside| {
                 inside.files.insert("/keys/token".into(), KEY.into());
@@ -1178,22 +1374,27 @@ mod tests {
             fake
         }
 
-        fn change<T>(&self, change: impl FnOnce(&mut Inside) -> T) -> T {
+        pub(crate) fn change<T>(&self, change: impl FnOnce(&mut Inside) -> T) -> T {
             change(&mut self.0.borrow_mut())
         }
         fn step(&self, name: impl Display) -> Result<()> {
             self.change(|inside| inside.step(name.to_string())).map_err(|text| Error::new(ErrorKind::Failed, format!("{text}.")))
         }
+        /// Whether nobody holds a program there.
+        fn is_free(&self, path: &Path) -> io::Result<()> {
+            let is_held = |inside: &mut Inside| inside.holds.iter().any(|(place, hold)| place.starts_with(path) && hold.strong_count() > 0);
+            if self.change(is_held) { Err(io::ErrorKind::ResourceBusy.into()) } else { Ok(()) }
+        }
         fn io(&self, name: &str, path: &Path) -> io::Result<()> {
             self.change(|inside| inside.step(format!("{name} {}", path.display()))).map_err(io::Error::other)
         }
-        fn answers(&self) -> Option<String> {
+        pub(crate) fn answers(&self) -> Option<String> {
             self.change(|inside| inside.answers())
         }
         /// The power fails, and later the user signs in again. This is what the program does then that watches over the
         /// server, when it finds that an installation broke off.
         /// Tells whether there was one.
-        fn reboot(&self) -> bool {
+        pub(crate) fn reboot(&self) -> bool {
             let broke_off = self.exists(&setup().before());
             self.change(|inside| {
                 inside.running.clear();
@@ -1206,10 +1407,17 @@ mod tests {
             }
             broke_off
         }
-        fn heal(&self) {
+        /// They end by themselves, and are started again.
+        pub(crate) fn end_servers(&self) {
+            self.change(|inside| {
+                inside.running.retain(|process| !process.program.ends_with("rzura/app/zerzura.exe") || process.args[1] != "serve");
+                inside.revive();
+            });
+        }
+        pub(crate) fn heal(&self) {
             self.change(|inside| (inside.fails, inside.dies) = (None, None));
         }
-        fn install(&self) -> Result<Vec<String>> {
+        pub(crate) fn install(&self) -> Result<Vec<String>> {
             install(self, &setup(), &Wishes::default())
         }
         fn mode(&self) -> Option<String> {
@@ -1312,6 +1520,7 @@ mod tests {
         }
         fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
             self.io("rename", from)?;
+            self.is_free(from).and(self.is_free(to))?;
             self.change(|inside| {
                 assert!(!inside.running.iter().any(|process| Path::new(&process.program) == to), "{to:?} runs");
                 let contents = inside.files.remove(from).unwrap_or_else(|| panic!("{from:?} does not exist"));
@@ -1321,8 +1530,14 @@ mod tests {
         }
         fn remove(&self, path: &Path) -> io::Result<()> {
             self.io("remove", path)?;
+            assert!(!path.starts_with("/programs") || self.is_administrator(), "nobody else can do that");
+            self.is_free(path)?;
             self.change(|inside| inside.files.retain(|file, _| !file.starts_with(path)));
             Ok(())
+        }
+        fn remove_empty(&self, folder: &Path) -> io::Result<()> {
+            assert!(!folder.starts_with("/programs") || self.is_administrator(), "nobody else can do that");
+            self.io("remove the empty", folder)
         }
         fn remove_others(&self, file: &Path) -> io::Result<()> {
             self.io("remove others than", file)?;
@@ -1339,6 +1554,9 @@ mod tests {
         }
         fn task(&self, name: &str) -> Result<Option<String>> {
             self.step("look at the task")?;
+            if self.change(|inside| inside.hides_tasks) && name == setup().admin_task() {
+                return Err(no_rights());
+            }
             Ok(self.change(|inside| inside.tasks.get(name).cloned()))
         }
         fn set_task(&self, name: &str, definition: &str) -> Result<()> {
@@ -1353,6 +1571,9 @@ mod tests {
         }
         fn start_task(&self, name: &str) -> Result<()> {
             self.step("start the task")?;
+            if !self.change(|inside| inside.tasks.contains_key(name)) {
+                return Err(Error::new(ErrorKind::NotFound, "There is no such task."));
+            }
             self.change(|inside| inside.start(name));
             Ok(())
         }
@@ -1365,6 +1586,9 @@ mod tests {
         }
         fn ask_to_end(&self, pid: u32) -> bool {
             self.change(|inside| {
+                if inside.serves_as_administrator() && std::mem::take(&mut inside.is_slow_to_listen) {
+                    return false;
+                }
                 let asked = !inside.deaf && inside.running.iter().any(|process| process.pid == pid && process.program.ends_with(PROGRAM));
                 inside.running.retain(|process| !asked || process.pid != pid);
                 asked
@@ -1373,7 +1597,11 @@ mod tests {
         fn end(&self, pid: u32) -> Result<()> {
             let program =
                 self.change(|inside| inside.running.iter().find(|process| process.pid == pid).map(|process| process.program.clone()));
-            self.step(format!("end {}", program.unwrap_or_default()))?;
+            let program = program.unwrap_or_default();
+            self.step(format!("end {program}"))?;
+            if program.starts_with("/programs") && !self.is_administrator() {
+                return Err(no_rights());
+            }
             self.change(|inside| inside.running.retain(|process| process.pid != pid));
             Ok(())
         }
@@ -1426,7 +1654,109 @@ mod tests {
             Ok(())
         }
         fn sleep(&self, time: Duration) {
-            self.change(|inside| inside.slept += time);
+            self.change(|inside| {
+                inside.slept += time;
+                inside.leave();
+            });
+        }
+
+        fn choice(&self, _settings: &Path) -> Choice {
+            self.change(|inside| inside.choice())
+        }
+        fn is_administrator(&self) -> bool {
+            self.change(|inside| inside.is_administrator)
+        }
+        fn can_be_administrator(&self) -> bool {
+            self.change(|inside| inside.can_be_administrator)
+        }
+        fn hold_program(&self, program: Which) -> io::Result<super::Held> {
+            let (place, is_closed) = match program {
+                Which::Running => (None, false),
+                Which::At(place) => (Some(place), false),
+                Which::Closed(place) => (Some(place), true),
+            };
+            self.io("hold", place.unwrap_or(Path::new("this program")))?;
+            Ok(self.change(|inside| {
+                let hold = Rc::new(());
+                if let Some(place) = place.filter(|_| !is_closed) {
+                    inside.holds.push((place.into(), Rc::downgrade(&hold)));
+                }
+                let contents = place.map_or_else(|| inside.me.clone().into(), |place| inside.files[place].clone());
+                let sha256 = String::from_utf8(contents.clone()).unwrap();
+                super::Held { sha256, file: Box::new(Open { place: place.map(Path::to_path_buf), contents, is_closed, _hold: hold }) }
+            }))
+        }
+        fn copy_held(&self, program: &super::Held, to: &Path) -> io::Result<()> {
+            self.io("copy to", to)?;
+            self.change(|inside| {
+                let mut contents = open_one(program).contents.clone();
+                if inside.copies_another {
+                    contents.push(b'!');
+                }
+                inside.files.insert(to.into(), contents);
+            });
+            Ok(())
+        }
+        fn elevate(&self, program: &super::Held, command: &str) -> Result<Elevated> {
+            self.step("ask for administrator rights")?;
+            let open = open_one(program);
+            let program = open.place.as_deref().expect("it has a place");
+            let near = self.change(|inside| inside.files.keys().filter(|file| file.starts_with(program.parent().unwrap())).count());
+            assert_eq!(near, 1, "something else lies next to it");
+            let answer = self.change(|inside| {
+                assert_eq!(inside.files[program], open.contents, "it is another one");
+                let can_only_be_changed_by_administrators = program.starts_with("/programs") && inside.open.is_none();
+                assert!(!open.is_closed || can_only_be_changed_by_administrators, "others could replace {}", program.display());
+                inside.elevated.push(program.into());
+                if inside.is_swapped {
+                    inside.files.insert(program.into(), "something else".into());
+                }
+                inside.declines
+            });
+            if answer {
+                return Ok(Elevated::Declined);
+            }
+            let me = self.change(|inside| {
+                inside.is_administrator = true;
+                let me = inside.text(program);
+                std::mem::replace(&mut inside.me, me)
+            });
+            let done = match command.split_once(' ') {
+                Some((admin::PLACE, both)) => {
+                    let (sha256, terms) = both.rsplit_once(' ').unwrap();
+                    admin::place(self, &setup(), sha256, terms)
+                }
+                _ => admin::clear(self, &setup()),
+            };
+            let is_cut_off = self.change(|inside| {
+                (inside.is_administrator, inside.me) = (false, me);
+                inside.is_cut_off
+            });
+            if is_cut_off {
+                return Err(no_rights());
+            }
+            Ok(if done.is_ok() { Elevated::Done } else { Elevated::Failed })
+        }
+        fn rights(&self, path: &Path) -> Result<String> {
+            self.step(format!("look at who can change {}", path.display()))?;
+            let is_open = self.change(|inside| inside.open.as_deref() == Some(path));
+            Ok(format!("O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;{};;;BU)", if is_open { "0x1301bf" } else { "0x1200a9" }))
+        }
+        fn task_rights(&self, name: &str) -> Result<String> {
+            self.rights(Path::new(name))
+        }
+        fn make_closed_folder(&self, folder: &Path) -> Result<()> {
+            assert!(self.is_administrator(), "nobody else can do that");
+            self.step(format!("make {}", folder.display()))?;
+            self.change(|inside| inside.open.take_if(|open| open == folder));
+            Ok(())
+        }
+        fn set_closed_task(&self, name: &str, definition: &str) -> Result<()> {
+            assert!(self.is_administrator() && definition.contains("HighestAvailable"));
+            self.step("set the closed task")?;
+            let old = self.change(|inside| inside.tasks.insert(name.into(), definition.into()));
+            assert!(old.is_none(), "it would keep its owner");
+            Ok(())
         }
     }
 

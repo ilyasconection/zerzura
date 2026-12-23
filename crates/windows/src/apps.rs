@@ -18,7 +18,7 @@ use zerzura_core::program::{Running, paths_in};
 use zerzura_core::{Error, ErrorKind, Result};
 
 use crate::rules::{self, Target};
-use crate::{Desktop, input};
+use crate::{Desktop, admin, input};
 
 impl Apps for Desktop {
     fn started(&self, pid: u32) -> Option<u64> {
@@ -26,10 +26,7 @@ impl Apps for Desktop {
         start_of(*process)
     }
     fn launch(&self, launch: &Launch) -> Result<Option<u32>> {
-        let app = launch.app.trim();
-        if app.is_empty() || app.contains(['\0', '"']) || launch.args.iter().any(|arg| arg.contains('\0')) {
-            return Err(invalid("The name of the app is empty or has a sign that no name can have. Nothing was started."));
-        }
+        let app = name_in(launch)?;
         let folder = working_folder(launch.cwd.as_deref())?;
         let target = rules::target(app);
         let what = match target {
@@ -105,8 +102,57 @@ impl Apps for Desktop {
     }
 }
 
+/// Only programs, and a bare name only means one that administrators put there: what runs with these rights must not be
+/// for others to choose.
+pub fn launch_as_administrator(launch: &Launch) -> Result<Option<u32>> {
+    let app = name_in(launch)?;
+    let folder = launch.cwd.as_deref().map_or_else(|| Ok(admin::system_folder()), |folder| working_folder(Some(folder)))?;
+    let program = match rules::target(app) {
+        Target::FullPath if Path::new(app).symlink_metadata().is_ok() => app.to_owned(),
+        Target::FullPath => return Err(Error::new(ErrorKind::NotFound, format!("{app} does not exist. Nothing was started."))),
+        Target::Name => find_among_closed(app).ok_or_else(|| {
+            let message = format!("Windows has no program called {app}. Nothing was started. With admin, give the full path of others.");
+            Error::new(ErrorKind::NotFound, message)
+        })?,
+        _ => String::new(),
+    };
+    if !rules::is_program(&program) {
+        return Err(invalid(format!(
+            "Only a program can start with administrator rights, and {app} is none. Nothing was started. Start the program that opens it, \
+             such as msiexec.exe, mmc.exe or cmd.exe, and give the file in its arguments."
+        )));
+    }
+    let leads_there = |text: &str| paths_in(text, &folder).iter().any(|path| leads_to_zerzura(path));
+    if leads_to_zerzura(Path::new(&program)) || launch.args.iter().any(|arg| leads_there(arg)) {
+        return Err(Error::new(
+            ErrorKind::Denied,
+            format!("{app} leads to Zerzura itself, which only the user may start. Nothing was started."),
+        ));
+    }
+    bring_forward();
+    start_program(&program, &rules::arguments(&launch.args), &folder).map(Some)
+}
+
+fn name_in(launch: &Launch) -> Result<&str> {
+    let app = launch.app.trim();
+    if app.is_empty() || app.contains(['\0', '"']) || launch.args.iter().any(|arg| arg.contains('\0')) {
+        return Err(invalid("The name of the app is empty or has a sign that no name can have. Nothing was started."));
+    }
+    Ok(app)
+}
+
+/// Not in the PATH, which every program of the user can change.
+fn find_among_closed(name: &str) -> Option<String> {
+    let file = if rules::is_program(name) { name.to_owned() } else { format!("{name}.exe") };
+    let system = admin::system_folder();
+    let windows = system.parent().map(Path::to_path_buf);
+    let folders = [Some(system.clone()), windows, Some(system.join("wbem")), Some(system.join(r"WindowsPowerShell\v1.0"))];
+    let found = folders.into_iter().flatten().map(|folder| folder.join(&file)).find(|path| path.is_file());
+    found.map(|path| path.to_string_lossy().into_owned()).or_else(|| registered_program(&file, &[HKEY_LOCAL_MACHINE]))
+}
+
 /// Lets the new window open in front instead of blinking in the taskbar.
-fn bring_forward() {
+pub fn bring_forward() {
     input::claim_last_input();
     let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
 }
@@ -136,24 +182,26 @@ fn find_named(name: &str) -> Option<String> {
         places.find(|place| place.symlink_metadata().is_ok_and(|found| !found.is_dir())).map(|found| found.to_string_lossy().into_owned())
     };
     if name.contains('.')
-        && let Some(found) = within(name).or_else(|| registered_program(name))
+        && let Some(found) = within(name).or_else(|| registered_program(name, &EVERYWHERE))
     {
         return Some(found);
     }
     let program = format!("{name}.exe");
     let others = || ["com", "bat", "cmd", "msc"].iter().find_map(|extension| within(&format!("{name}.{extension}")));
-    within(&program).or_else(|| registered_program(&program)).or_else(others)
+    within(&program).or_else(|| registered_program(&program, &EVERYWHERE)).or_else(others)
 }
 
+const EVERYWHERE: [HKEY; 2] = [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE];
+
 /// Many installers do not extend the PATH but register their program here.
-fn registered_program(file: &str) -> Option<String> {
+fn registered_program(file: &str, places: &[HKEY]) -> Option<String> {
     let key = HSTRING::from(format!(r"Software\Microsoft\Windows\CurrentVersion\App Paths\{file}"));
-    [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE].into_iter().find_map(|root| {
+    places.iter().find_map(|root| {
         let mut path = [0u16; 1024];
         let mut size = size_of_val(&path) as u32;
         // Also takes a value with %variables% in it, and fills them in.
         let read =
-            unsafe { RegGetValueW(root, &key, PCWSTR::null(), RRF_RT_REG_SZ, None, Some(path.as_mut_ptr().cast()), Some(&mut size)) };
+            unsafe { RegGetValueW(*root, &key, PCWSTR::null(), RRF_RT_REG_SZ, None, Some(path.as_mut_ptr().cast()), Some(&mut size)) };
         let path = text(&path).trim_matches('"').to_owned();
         (read == ERROR_SUCCESS && rules::is_program(&path) && Path::new(&path).symlink_metadata().is_ok()).then_some(path)
     })
@@ -257,17 +305,22 @@ fn open(what: &str, args: &str, folder: &Path) -> Result<Option<u32>> {
 /// Does not wait forever: Windows may be asking the user something first.
 fn on_shell_thread<T: Send + 'static>(what: &str, work: impl FnOnce() -> T + Send + 'static) -> Result<T> {
     let (done, result) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let ready = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
-        let _ = done.send(work());
-        if ready.is_ok() {
-            unsafe { CoUninitialize() };
-        }
-    });
+    drop(on_new_shell_thread(move || done.send(work())));
     result.recv_timeout(Duration::from_secs(20)).map_err(|_| {
         let message =
             format!("Windows is not done with {what} yet. It may be asking the user something. Look at the screen before trying again.");
         Error::new(ErrorKind::Timeout, message)
+    })
+}
+
+pub fn on_new_shell_thread<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> std::thread::JoinHandle<T> {
+    std::thread::spawn(move || {
+        let ready = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
+        let done = work();
+        if ready.is_ok() {
+            unsafe { CoUninitialize() };
+        }
+        done
     })
 }
 
@@ -279,7 +332,8 @@ fn nothing_called(what: &str) -> Error {
 
 fn needs_administrator(what: &str) -> Error {
     let message = format!(
-        "{what} only starts with administrator rights, which Zerzura never asks for. Nothing was started. Ask the user to start it."
+        "{what} only starts with administrator rights, which Zerzura does not ask for here. Nothing was started. Ask the user to start it, or \
+         use admin if they allowed that."
     );
     Error::new(ErrorKind::Denied, message)
 }
@@ -319,10 +373,16 @@ pub fn program_path(pid: u32) -> Option<PathBuf> {
 
 /// The full path of a running program.
 pub fn program_file(process: HANDLE) -> Option<String> {
+    image_of(process).ok().map(|path| String::from_utf16_lossy(&path))
+}
+
+/// The same as Windows has it, which need not be valid text.
+pub fn image_of(process: HANDLE) -> windows::core::Result<Vec<u16>> {
     let mut path = vec![0u16; 32 * 1024];
     let mut length = path.len() as u32;
-    unsafe { QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, PWSTR(path.as_mut_ptr()), &mut length).ok()? };
-    Some(String::from_utf16_lossy(&path[..length as usize]))
+    unsafe { QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, PWSTR(path.as_mut_ptr()), &mut length)? };
+    path.truncate(length as usize);
+    Ok(path)
 }
 
 /// Whether this program is Zerzura: the one that is running now, or any other copy, such as the one that asks for the
@@ -351,29 +411,31 @@ pub fn runs_zerzura(pid: u32) -> Option<bool> {
 /// Whether Windows keeps our input away from this process. It does so without an error, so this has to be asked first.
 pub fn outranks_us(pid: u32) -> bool {
     static OWN: OnceLock<u32> = OnceLock::new();
-    let own = *OWN.get_or_init(|| unsafe { rank(GetCurrentProcess()) }.unwrap_or(SECURITY_MEDIUM));
+    let own = *OWN.get_or_init(|| rank(unsafe { GetCurrentProcess() }).unwrap_or(SECURITY_MEDIUM));
     match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
         Ok(process) => {
             let process = unsafe { Owned::new(process) };
             // Not even being allowed to ask is how a program with more rights answers.
-            unsafe { rank(*process) }.map_or(true, |rank| rank > own)
+            rank(*process).map_or(true, |rank| rank > own)
         }
         Err(error) => error.code() == ERROR_ACCESS_DENIED.to_hresult(),
     }
 }
 
-const SECURITY_MEDIUM: u32 = 0x2000;
+pub const SECURITY_MEDIUM: u32 = 0x2000;
 
-unsafe fn rank(process: HANDLE) -> windows::core::Result<u32> {
+fn rank(process: HANDLE) -> windows::core::Result<u32> {
+    rank_of(*admin::token_of(process, TOKEN_QUERY)?)
+}
+
+/// How far these rights go.
+pub fn rank_of(token: HANDLE) -> windows::core::Result<u32> {
     // Room for the label and the identifier it points to, aligned for the pointer inside.
     let mut label = [0u64; 16];
     unsafe {
-        let mut token = HANDLE::default();
-        OpenProcessToken(process, TOKEN_QUERY, &mut token)?;
-        let token = Owned::new(token);
         let mut used = 0;
         let size = size_of_val(&label) as u32;
-        GetTokenInformation(*token, TokenIntegrityLevel, Some(label.as_mut_ptr().cast::<c_void>()), size, &mut used)?;
+        GetTokenInformation(token, TokenIntegrityLevel, Some(label.as_mut_ptr().cast::<c_void>()), size, &mut used)?;
         let sid = (*label.as_ptr().cast::<TOKEN_MANDATORY_LABEL>()).Label.Sid;
         let parts = u32::from(*GetSidSubAuthorityCount(sid));
         Ok(*GetSidSubAuthority(sid, parts.saturating_sub(1)))

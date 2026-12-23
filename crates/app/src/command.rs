@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use zerzura_core::install::Wishes;
-use zerzura_core::{Error, ErrorKind, Result};
+use zerzura_core::{Error, ErrorKind, Result, admin};
 
 pub const HELP: &str = "Usage:
   zerzura install [options]   Install Zerzura for you, or replace the version that is there
@@ -15,6 +15,8 @@ pub const HELP: &str = "Usage:
       --quiet                 Show a window only when something goes wrong or has to be answered
   zerzura uninstall [--quiet] Remove it. The settings and the key stay
   zerzura mode                Choose between Safe and Bypass
+  zerzura admin on            Allow your assistant to use administrator rights, in Bypass only
+  zerzura admin off           Take them away again
   zerzura secrets <folder>    Keep the passwords in this folder, for your assistant to use without seeing them
   zerzura secrets --off       Delete them from Zerzura
   zerzura serve --config <file>
@@ -32,6 +34,18 @@ pub enum Command {
         quiet: bool,
     },
     Mode,
+    /// Whether the assistant may use administrator rights.
+    Admin {
+        on: bool,
+    },
+    /// What Windows starts with these rights once the user agreed.
+    AdminPlace {
+        sha256: String,
+        terms: String,
+    },
+    AdminClear,
+    /// Starts something without them, for a server that has them.
+    Open,
     /// The folder with the secrets to keep, or none anymore.
     Secrets {
         folder: Option<PathBuf>,
@@ -70,6 +84,19 @@ pub fn parse(args: &[String]) -> Result<Command> {
             _ => Err(wrong("secrets needs one folder, or --off.")),
         };
     }
+    if name == "admin" {
+        return match options {
+            [on] if on == "on" => Ok(Command::Admin { on: true }),
+            [off] if off == "off" => Ok(Command::Admin { on: false }),
+            _ => Err(wrong("admin needs on or off.")),
+        };
+    }
+    if name == admin::PLACE {
+        return match options {
+            [sha256, terms] => Ok(Command::AdminPlace { sha256: sha256.clone(), terms: terms.clone() }),
+            _ => Err(wrong(format!("{name} needs two sha256."))),
+        };
+    }
     let (mut wishes, mut quiet, mut fake, mut settings) = (Wishes::default(), false, false, None);
     let mut options = options.iter();
     while let Some(option) = options.next() {
@@ -99,6 +126,8 @@ pub fn parse(args: &[String]) -> Result<Command> {
         "uninstall" => Command::Uninstall { quiet },
         "mode" => Command::Mode,
         "finish" => Command::Finish,
+        admin::CLEAR => Command::AdminClear,
+        admin::HELPER => Command::Open,
         "keep" => Command::Keep { settings: settings()? },
         "serve" => Command::Serve { settings: settings()?, fake },
         "--version" => Command::Version,
@@ -140,6 +169,13 @@ mod tests {
         assert_eq!(read("keep --config c").unwrap(), Command::Keep { settings: folder.join("c") });
         assert_eq!(read("secrets keys").unwrap(), Command::Secrets { folder: Some(folder.join("keys")) });
         assert_eq!(read("secrets --off").unwrap(), Command::Secrets { folder: None });
+        assert_eq!((read("admin on").unwrap(), read("admin off").unwrap()), (Command::Admin { on: true }, Command::Admin { on: false }));
+        assert_eq!(
+            read(&format!("{} 12ab 34cd", admin::PLACE)).unwrap(),
+            Command::AdminPlace { sha256: "12ab".into(), terms: "34cd".into() }
+        );
+        assert_eq!(read(admin::CLEAR).unwrap(), Command::AdminClear);
+        assert_eq!(read(admin::HELPER).unwrap(), Command::Open);
         assert_eq!((read("--version").unwrap(), read("--help").unwrap()), (Command::Version, Command::Help));
     }
 
@@ -156,6 +192,12 @@ mod tests {
             ("install --port 65536", "not a port"),
             ("uninstall --port 1", "no uninstall --port"),
             ("mode bypass", "no mode bypass"),
+            ("admin", "needs on or off"),
+            ("admin yes", "needs on or off"),
+            ("admin on --quiet", "needs on or off"),
+            ("admin-place", "needs two sha256"),
+            ("admin-place 12ab", "needs two sha256"),
+            ("admin-clear now", "no admin-clear now"),
             ("secrets", "needs one folder"),
             ("secrets a b", "needs one folder"),
             ("secrets --of", "needs one folder"),

@@ -331,18 +331,19 @@ mod live {
     use windows::Win32::System::LibraryLoader::*;
     use windows::Win32::System::SystemInformation::GetLocalTime;
     use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
-    use windows::Win32::System::WinRT::Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess};
+    use windows::Win32::System::WinRT::Direct3D11::IDirect3DDxgiInterfaceAccess;
     use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
     use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
     use windows::Win32::UI::Input::*;
     use windows::Win32::UI::WindowsAndMessaging::*;
-    use windows::core::{BOOL, HRESULT, HSTRING, Interface, Owned, PCSTR, PCWSTR, w};
+    use windows::core::{BOOL, HRESULT, HSTRING, IInspectable, Interface, Owned, PCSTR, PCWSTR, w};
+    use zerzura_core::admin::as_usual;
     use zerzura_core::platform::{Audience, Film, Happening, Recorder, Recording, Screen, View, WindowId};
     use zerzura_core::record::film_size;
     use zerzura_core::{Error, ErrorKind, Result};
 
     use super::*;
-    use crate::{Desktop, apps, refused, screen};
+    use crate::{Desktop, Function, apps, look_up, refused, screen};
 
     /// Of a window that does not change, Windows still gives one picture at once.
     const FIRST_PICTURE: Duration = Duration::from_secs(4);
@@ -739,10 +740,22 @@ mod live {
     impl Gpu {
         fn new() -> windows::core::Result<Self> {
             let open = |kind| -> windows::core::Result<(ID3D11Device, ID3D11DeviceContext)> {
-                let (mut device, mut context) = (None, None);
-                let (none, flags) = (HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT);
+                let (mut device, mut context) = (None::<ID3D11Device>, None::<ID3D11DeviceContext>);
+                let (null, null_mut, flags) = (std::ptr::null(), std::ptr::null_mut(), D3D11_CREATE_DEVICE_BGRA_SUPPORT);
+                let (to_device, to_context) = ((&raw mut device).cast(), (&raw mut context).cast());
                 unsafe {
-                    D3D11CreateDevice(None, kind, none, flags, None, D3D11_SDK_VERSION, Some(&mut device), None, Some(&mut context))
+                    D3D11CreateDevice(
+                        null_mut,
+                        kind,
+                        HMODULE::default(),
+                        flags,
+                        null,
+                        0,
+                        D3D11_SDK_VERSION,
+                        to_device,
+                        null_mut.cast(),
+                        to_context,
+                    )
                 }?;
                 device.zip(context).ok_or_else(|| E_FAIL.into())
             };
@@ -751,7 +764,9 @@ mod live {
             unsafe {
                 // Windows fills the pictures from threads of its own.
                 let _ = context.cast::<ID3D11Multithread>()?.SetMultithreadProtected(true);
-                let runtime = CreateDirect3D11DeviceFromDXGIDevice(&device.cast::<IDXGIDevice>()?)?.cast()?;
+                let graphics = device.cast::<IDXGIDevice>()?;
+                let runtime: IInspectable = made(|out| CreateDirect3D11DeviceFromDXGIDevice(graphics.as_raw(), out))?;
+                let runtime = runtime.cast()?;
                 Ok(Self { device, context, runtime })
             }
         }
@@ -970,14 +985,15 @@ mod live {
         }
     }
 
-    // Some editions of Windows come without Media Foundation. Zerzura has to start there all the same, so its functions
-    // are only looked up when a recording begins.
+    // These functions are only looked up when a recording begins. Some editions of Windows come without Media Foundation,
+    // and Zerzura has to start there all the same. The library for Direct3D brings another one along, for which Windows
+    // looks next to the program first while that starts. See `LoadConfiguration`.
     macro_rules! looked_up {
         ($library:literal: $(fn $name:ident($($argument:ident: $kind:ty),*);)*) => {
             $(
-                #[allow(non_snake_case)]
+                #[allow(non_snake_case, clippy::too_many_arguments)]
                 unsafe fn $name($($argument: $kind),*) -> windows::core::Result<()> {
-                    static FOUND: OnceLock<Option<unsafe extern "system" fn() -> isize>> = OnceLock::new();
+                    static FOUND: OnceLock<Option<Function>> = OnceLock::new();
                     let name = concat!(stringify!($name), "\0");
                     let Some(found) = *FOUND.get_or_init(|| look_up(w!($library), PCSTR(name.as_ptr()))) else {
                         return Err(ERROR_PROC_NOT_FOUND.to_hresult().into());
@@ -993,6 +1009,21 @@ mod live {
 
     type Out = *mut *mut c_void;
 
+    looked_up! { "d3d11.dll":
+        fn D3D11CreateDevice(
+            adapter: *mut c_void,
+            kind: D3D_DRIVER_TYPE,
+            software: HMODULE,
+            flags: D3D11_CREATE_DEVICE_FLAG,
+            levels: *const D3D_FEATURE_LEVEL,
+            number_of_levels: u32,
+            version: u32,
+            device: Out,
+            level: *mut D3D_FEATURE_LEVEL,
+            context: Out
+        );
+        fn CreateDirect3D11DeviceFromDXGIDevice(graphics: *mut c_void, device: Out);
+    }
     looked_up! { "mfplat.dll":
         fn MFStartup(version: u32, flags: u32);
         fn MFShutdown();
@@ -1004,10 +1035,6 @@ mod live {
     }
     looked_up! { "mfreadwrite.dll":
         fn MFCreateSinkWriterFromURL(url: PCWSTR, stream: *mut c_void, attributes: *mut c_void, writer: Out);
-    }
-
-    fn look_up(library: PCWSTR, name: PCSTR) -> Option<unsafe extern "system" fn() -> isize> {
-        unsafe { GetProcAddress(LoadLibraryExW(library, None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?, name) }
     }
 
     /// Takes what a function put into its last argument.
@@ -1133,8 +1160,10 @@ mod live {
 
         fn with(path: &Path, size: (u32, u32), way: usize) -> windows::core::Result<Self> {
             let name = HSTRING::from(path);
-            let stream: IMFByteStream = made(|out| unsafe {
-                MFCreateFile(MF_ACCESSMODE_READWRITE, MF_OPENMODE_FAIL_IF_EXIST, MF_FILEFLAGS_NONE, PCWSTR(name.as_ptr()), out)
+            let stream: IMFByteStream = made(|out| {
+                as_usual(|| unsafe {
+                    MFCreateFile(MF_ACCESSMODE_READWRITE, MF_OPENMODE_FAIL_IF_EXIST, MF_FILEFLAGS_NONE, PCWSTR(name.as_ptr()), out)
+                })
             })?;
             match timed(WAYS[way].0, || unsafe { Self::prepare(&stream, size, WAYS[way]) }) {
                 Ok((writer, index)) => Ok(Self { writer, stream, path: path.into(), size, index, pictures: 0, way }),
@@ -1142,7 +1171,7 @@ mod live {
                     // The file is ours: it did not exist a moment ago.
                     let _ = unsafe { stream.Close() };
                     drop(stream);
-                    let _ = fs::remove_file(path);
+                    let _ = as_usual(|| fs::remove_file(path));
                     Err(error)
                 }
             }
@@ -1221,7 +1250,7 @@ mod live {
 
         fn discard(&self) {
             let _ = unsafe { self.stream.Close() };
-            let _ = fs::remove_file(&self.path);
+            let _ = as_usual(|| fs::remove_file(&self.path));
         }
 
         fn finish(self) -> Result<()> {

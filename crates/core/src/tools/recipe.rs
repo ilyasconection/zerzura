@@ -68,7 +68,7 @@ appear after a step. Write {file} where a text differs each time, and say in inp
 }
 
 fn shelf(call: &Call) -> Shelf {
-    Shelf::new(&call.hub.config.data_dir)
+    Shelf::new(&call.hub.config.data_dir).sealed_in(call.hub.given.get().map(|given| given.sealed_recipes.clone()))
 }
 
 /// Where the arguments of a tool say what it is for.
@@ -227,7 +227,7 @@ struct Run {
 
 impl Task for Run {
     fn run(self, call: &Call) -> Result<Output> {
-        let recipe = shelf(call).load(&self.name)?;
+        let recipe = shelf(call).load_to_run(&self.name)?;
         // A mistake in the last step is found before the first one is done.
         let mut steps = Vec::new();
         for (number, step) in (1..).zip(recipe.filled(&self.inputs)?) {

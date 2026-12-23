@@ -1,6 +1,8 @@
 //! Zerzura's hands and eyes on Windows.
 
 #[cfg(windows)]
+pub mod admin;
+#[cfg(windows)]
 mod apps;
 #[cfg(any(windows, test))]
 mod ask;
@@ -48,6 +50,17 @@ impl Desktop {
         screen::use_real_pixels();
         Self::default()
     }
+}
+
+/// Of a library that is only looked up when it is needed. It has another type in truth.
+#[cfg(windows)]
+pub(crate) type Function = unsafe extern "system" fn() -> isize;
+
+/// Only among the libraries of Windows.
+#[cfg(windows)]
+pub(crate) fn look_up(library: windows::core::PCWSTR, name: windows::core::PCSTR) -> Option<Function> {
+    use windows::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
+    unsafe { GetProcAddress(LoadLibraryExW(library, None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?, name) }
 }
 
 /// For a call Windows turned down. `what` says what was tried and what did not happen.
@@ -269,6 +282,66 @@ mod rules {
             },
             None => path.to_owned(),
         }
+    }
+
+    /// Whether Windows starts exactly the file that this path names. It drops dots and spaces at the end of a name, for
+    /// one, so a program in `Zerzura.` would be another one than the path says. Only on a disk of this computer.
+    pub fn is_exact_path(path: &str) -> bool {
+        /// Longer ones only work with some of the functions of Windows.
+        const LONGEST: usize = 259;
+        let is_exact = |name: &str| {
+            let is_odd = |sign: char| sign < ' ' || r#"/:*?"<>|"#.contains(sign);
+            !name.is_empty() && !name.ends_with(['.', ' ']) && !name.contains(is_odd)
+        };
+        let mut names = path.split('\\');
+        let is_disk = |disk: &str| matches!(disk.as_bytes(), [letter, b':'] if letter.is_ascii_alphabetic());
+        names.next().is_some_and(is_disk) && names.clone().next().is_some() && names.all(is_exact) && path.encode_utf16().count() <= LONGEST
+    }
+
+    /// The names and values in a list from Windows. Its first lines can be about drives, with a name that starts with `=`.
+    pub fn read_surroundings(list: &str) -> Vec<(String, String)> {
+        let lines = list.split('\0').filter_map(|line| line.split_once('='));
+        lines.filter(|(name, _)| !name.is_empty()).map(|(name, value)| (name.to_owned(), value.to_owned())).collect()
+    }
+
+    /// Whether something about the rights of a program may be so. What Windows does not tell may be: it is better to be
+    /// careful for nothing than not to be.
+    pub fn may_be(answer: Option<bool>) -> bool {
+        answer != Some(false)
+    }
+
+    /// The names under which programs look for the folder of Windows and its disk.
+    pub fn places_of_windows(folder: &str) -> Option<[(String, String); 3]> {
+        let disk = folder.get(..2).filter(|disk| disk.ends_with(':'))?;
+        Some([("SystemDrive", disk), ("SystemRoot", folder), ("windir", folder)].map(|(name, value)| (name.to_owned(), value.to_owned())))
+    }
+
+    /// The surroundings of a program with administrator rights, which everything it starts gets too: those of the
+    /// computer, and of its own only what says who the user is. Every program of the user can add others, and some of
+    /// them name a library to load.
+    pub fn safe_surroundings(
+        of_the_computer: Vec<(String, String)>,
+        own: &[(String, String)],
+        places: [(String, String); 3],
+    ) -> Vec<(String, String)> {
+        const ABOUT_THE_USER: [&str; 10] = [
+            "APPDATA",
+            "HOMEDRIVE",
+            "HOMEPATH",
+            "LOCALAPPDATA",
+            "LOGONSERVER",
+            "SESSIONNAME",
+            "USERDOMAIN",
+            "USERDOMAIN_ROAMINGPROFILE",
+            "USERNAME",
+            "USERPROFILE",
+        ];
+        let is_about_the_user = |name: &str| ABOUT_THE_USER.iter().any(|known| known.eq_ignore_ascii_case(name));
+        let mut all = of_the_computer;
+        all.retain(|(name, _)| !is_about_the_user(name) && !places.iter().any(|(place, _)| place.eq_ignore_ascii_case(name)));
+        all.extend(own.iter().filter(|(name, _)| is_about_the_user(name)).cloned());
+        all.extend(places);
+        all
     }
 
     /// The clipboard's list of files: a DROPFILES header, then each path ended by a zero, then one more zero.
@@ -498,6 +571,71 @@ mod rules {
             assert_eq!(everyday_path(r"\\?\UNC\server\share\c.txt"), r"\\server\share\c.txt");
             assert_eq!(everyday_path(r"\\?\Volume{1}\c.txt"), r"\\?\Volume{1}\c.txt");
             assert_eq!(everyday_path(r"C:\c.txt"), r"C:\c.txt");
+        }
+
+        #[test]
+        fn what_is_not_known_about_the_rights_counts_as_more() {
+            assert_eq!([Some(true), None, Some(false)].map(may_be), [true, true, false]);
+            // Also when every program of the user has them.
+            let admin = include_str!("admin.rs").split_once("pub fn only_libraries_of_windows() -> Result<()> {").unwrap().1;
+            assert!(admin.trim_start().starts_with("if !is_administrator() {"));
+        }
+
+        #[test]
+        fn nothing_that_the_user_added_surrounds_an_administrator() {
+            assert_eq!((places_of_windows(""), places_of_windows("\\\\server\\share")), (None, None));
+            let list = "=C:=C:\\work\0Path=C:\\Windows;C:\\a=b\0windir=C:\\evil\0SYSTEMROOT=C:\\evil\0TEMP=C:\\Windows\\Temp\0USERPROFILE=C:\\Home\\Default\0\0";
+            let computer = read_surroundings(list);
+            assert_eq!(computer.len(), 5);
+            assert_eq!(computer[0], ("Path".into(), "C:\\Windows;C:\\a=b".into()));
+            let own = read_surroundings(
+                "COR_ENABLE_PROFILING=1\0COR_PROFILER_PATH=C:\\evil.dll\0PATH=C:\\evil\0windir=C:\\evil\0TEMP=C:\\evil\0UserProfile=C:\\Home\\Me\0USERNAME=Me",
+            );
+            let mut safe = safe_surroundings(computer, &own, places_of_windows("C:\\Windows").unwrap());
+            safe.sort();
+            let expected = [
+                ("Path", "C:\\Windows;C:\\a=b"),
+                ("SystemDrive", "C:"),
+                ("SystemRoot", "C:\\Windows"),
+                ("TEMP", "C:\\Windows\\Temp"),
+                ("USERNAME", "Me"),
+                ("UserProfile", "C:\\Home\\Me"),
+                ("windir", "C:\\Windows"),
+            ];
+            assert_eq!(safe, expected.map(|(name, value)| (name.to_owned(), value.to_owned())));
+        }
+
+        #[test]
+        fn only_paths_that_windows_leaves_alone_are_exact() {
+            for path in [r"C:\a.b\Program Files (x86)\ä 東.exe", r"d:\zerzura.exe", r"C:\.hidden\ a\b"] {
+                assert!(is_exact_path(path), "{path}");
+            }
+            let changed = [
+                r"C:\name.\zerzura.exe",
+                r"C:\name \zerzura.exe",
+                r"C:\name\zerzura.exe.",
+                r"C:\name\zerzura.exe ",
+                r"C:\name\..\zerzura.exe",
+                r"C:\name\.\zerzura.exe",
+                r"C:\name\\zerzura.exe",
+                r"C:\name/zerzura.exe",
+                r"C:\name\zerzura.exe:stream",
+                r"C:\na*me\zerzura.exe",
+                "C:\\na\u{1}me\\zerzura.exe",
+                r"C:\",
+                r"C:",
+                r"C:zerzura.exe",
+                r"\\server\share\zerzura.exe",
+                r"\\?\C:\name\zerzura.exe",
+                r"\Device\HarddiskVolume3\zerzura.exe",
+                r"zerzura.exe",
+                "",
+            ];
+            for path in changed {
+                assert!(!is_exact_path(path), "{path}");
+            }
+            let long = |length: usize| format!(r"C:\{}", "a".repeat(length - 3));
+            assert!(is_exact_path(&long(259)) && !is_exact_path(&long(260)));
         }
 
         #[test]

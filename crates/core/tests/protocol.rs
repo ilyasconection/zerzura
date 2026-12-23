@@ -343,6 +343,7 @@ fn the_list_of_tools_is_complete_and_short() {
             "recipe_list",
             "ask_user",
             "desktop_release",
+            "zerzura_mode",
         ]
     );
     assert!(setup.user.shown().is_empty(), "a list is no work");
@@ -352,7 +353,8 @@ fn the_list_of_tools_is_complete_and_short() {
     // Every session of the assistant reads this list, so it must not grow unnoticed.
     let size = json!(tools).to_string().len();
     assert!(size < 13_100, "{size}");
-    assert!(!json!(tools).to_string().to_lowercase().contains("bypass"), "no tool changes or mentions the mode");
+    let about_the_mode = tools.iter().filter(|tool| tool.to_string().to_lowercase().contains("bypass"));
+    assert_eq!(about_the_mode.map(|tool| &tool["name"]).collect::<Vec<_>>(), ["zerzura_mode"]);
 }
 
 #[test]

@@ -1,6 +1,7 @@
 //! Settings from `config.json`, the same file the first version used. Settings it does not know are ignored.
 
 use std::fs;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -9,6 +10,7 @@ use subtle::ConstantTimeEq;
 
 use crate::consent;
 use crate::mode::Mode;
+use crate::update::fingerprint;
 use crate::{Error, ErrorKind, Result, log, secrets};
 
 const SHORTEST_TOKEN: usize = 32;
@@ -65,6 +67,17 @@ impl Token {
     }
 }
 
+/// Stands for who is let in, and where: the key, the file it is in, and the address. Says nothing about the key.
+pub(crate) fn terms(host: &str, port: u16, token_file: &Path, token: &Token) -> Result<String> {
+    let all = serde_json::json!([host, port, token_file, token.0]).to_string();
+    fingerprint(all.as_bytes()).map_err(|e| Error::new(ErrorKind::Failed, e.to_string()))
+}
+
+/// Whether only programs on this computer can reach a server at this address.
+pub(crate) fn is_this_computer(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost") || host.parse::<IpAddr>().is_ok_and(|address| address.is_loopback())
+}
+
 pub struct Config {
     /// Where all this was read from.
     pub settings: PathBuf,
@@ -72,6 +85,7 @@ pub struct Config {
     pub port: u16,
     pub language: String,
     pub token: Token,
+    pub token_file: PathBuf,
     pub log_file: Option<PathBuf>,
     /// Where Zerzura keeps what it must remember.
     pub data_dir: PathBuf,
@@ -100,10 +114,13 @@ fn read(file: &Path) -> Result<String> {
     Ok(text.trim_start_matches('\u{feff}').to_owned())
 }
 
+fn named(folder: &Path, name: &str) -> bool {
+    folder.file_name().is_some_and(|found| found.eq_ignore_ascii_case(name))
+}
+
 /// Windows also runs a library that somebody puts next to a program. Where Zerzura is installed, everything is its own;
 /// anywhere else, such as in Downloads, it is only the program itself.
 fn with_what_lies_around(program: PathBuf) -> PathBuf {
-    let named = |folder: &Path, name: &str| folder.file_name().is_some_and(|found| found.eq_ignore_ascii_case(name));
     let app = program.parent().filter(|folder| named(folder, "app"));
     app.and_then(Path::parent).filter(|folder| named(folder, "Zerzura")).map(Path::to_path_buf).unwrap_or(program)
 }
@@ -112,6 +129,11 @@ impl Config {
     /// All that no tool may read or change.
     pub fn closed(&self) -> Vec<&Path> {
         self.own_files.iter().chain(&self.source).map(PathBuf::as_path).collect()
+    }
+
+    /// See [`crate::admin::may_serve`].
+    pub fn terms(&self) -> Result<String> {
+        terms(&self.host, self.port, &self.token_file, &self.token)
     }
 
     pub fn load(file: &Path) -> Result<Self> {
@@ -130,6 +152,8 @@ impl Config {
         let own_files = [data_dir.clone(), file.to_owned(), consent::file(file), secrets::file(file), found.token_file.clone()];
         // Whoever can write there decides what the next version is.
         let source = given(found.source);
+        // The server may be another copy than the one that is installed there.
+        let installed = file.parent().filter(|folder| named(folder, "Zerzura")).map(Path::to_path_buf);
         let logs = log_file.iter().flat_map(|file| [file.clone(), log::older(file)]);
         Ok(Self {
             settings: file.to_owned(),
@@ -137,7 +161,13 @@ impl Config {
             port: found.port,
             language: found.language,
             token: Token::new(&read(&found.token_file)?)?,
-            own_files: own_files.into_iter().chain(logs).chain(std::env::current_exe().ok().map(with_what_lies_around)).collect(),
+            token_file: found.token_file,
+            own_files: own_files
+                .into_iter()
+                .chain(installed)
+                .chain(logs)
+                .chain(std::env::current_exe().ok().map(with_what_lies_around))
+                .collect(),
             source,
             log_file,
             data_dir,
@@ -198,6 +228,27 @@ mod tests {
         );
         assert!(config.own_files.contains(&std::env::current_exe().unwrap()));
         assert_eq!(config.source, Some("/new".into()));
+    }
+
+    #[test]
+    fn the_installed_folder_is_closed_wherever_the_rest_is_kept() {
+        let text = "{\"tokenFile\":\"TOKEN\",\"dataDir\":\"/data\"}";
+        let folder = |name: &str| std::env::temp_dir().join(format!("zerzura-config-{}-{name}", std::process::id()));
+        let config = load("lies/Zerzura", LONG, text).unwrap();
+        assert!(config.own_files.contains(&folder("lies/Zerzura")), "{:?}", config.own_files);
+        let config = load("lies/elsewhere", LONG, text).unwrap();
+        assert!(!config.own_files.contains(&folder("lies/elsewhere")), "that folder may be anything");
+        let _ = fs::remove_dir(folder("lies"));
+    }
+
+    #[test]
+    fn only_this_computer_reaches_a_local_address() {
+        for host in ["127.0.0.1", "127.8.0.1", "::1", "localhost", "LocalHost"] {
+            assert!(is_this_computer(host), "{host}");
+        }
+        for host in ["0.0.0.0", "::", "192.0.2.5", "198.51.100.1", "localhost.example", "host.docker.internal", "0", ""] {
+            assert!(!is_this_computer(host), "{host}");
+        }
     }
 
     #[test]

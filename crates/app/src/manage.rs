@@ -8,7 +8,8 @@ use zerzura_core::mode::Mode;
 use zerzura_core::program::is_zerzura;
 use zerzura_core::strings::Strings;
 use zerzura_core::update::RELEASE;
-use zerzura_core::{Error, ErrorKind, Result};
+use zerzura_core::{Error, ErrorKind, Result, admin};
+use zerzura_windows::admin::{before_a_change, only_surroundings_of_windows};
 use zerzura_windows::install::{self as windows, Computer, reads_pictures, setup, show};
 
 use crate::{VERSION, console};
@@ -21,7 +22,16 @@ struct Work {
 
 impl Work {
     fn new() -> Result<Self> {
+        /// It may be starting again.
+        const FOR_THE_TASKBAR: Duration = Duration::from_secs(5);
         let setup = setup(VERSION)?;
+        // Before anything else, which would have more rights than it needs.
+        before_a_change(FOR_THE_TASKBAR).inspect_err(|e| Self::tell("Zerzura", &e.message, true, false))?;
+        Self::with_these_rights(setup)
+    }
+
+    /// Only for what never reaches for a place that the user can change.
+    fn with_these_rights(setup: Setup) -> Result<Self> {
         let computer = Computer::new(&setup)?;
         let chosen = install::read_settings(&setup.settings()).ok().and_then(|all| Some(all.get("language")?.as_str()?.to_owned()));
         let strings = Strings::of(&chosen.unwrap_or_else(|| computer.language()));
@@ -99,6 +109,33 @@ pub fn mode() -> Result<()> {
     let now = if changed.to == Some(Mode::Bypass) { work.strings.now_bypass } else { work.strings.now_safe };
     work.tell_change(changed, now, work.strings.mode_not_changed);
     Ok(())
+}
+
+pub fn admin(on: bool) -> Result<()> {
+    let work = Work::new()?;
+    Work::end(is_marked(), work.strings.admin_not_changed)?;
+    let changed = if on { admin::turn_on(&work.computer, &work.setup) } else { admin::turn_off(&work.computer, &work.setup) };
+    let changed = Work::end(changed, work.strings.admin_not_changed)?;
+    work.tell_change(changed, if on { work.strings.now_admin } else { work.strings.now_no_admin }, work.strings.admin_not_changed);
+    Ok(())
+}
+
+/// Started by Windows after the user agreed. Whoever asked for it goes on afterwards, and tells how it went when it went
+/// well.
+pub fn admin_place(sha256: &str, terms: &str) -> Result<()> {
+    only_surroundings_of_windows()?;
+    let work = Work::new()?;
+    Work::end(admin::place(&work.computer, &work.setup, sha256, terms), work.strings.admin_not_changed)
+}
+
+/// Started in the same way. Goes on without the usual rights too: it takes others away, and only reaches for what
+/// administrators alone can change.
+pub fn admin_clear() -> Result<()> {
+    only_surroundings_of_windows()?;
+    let setup = setup(VERSION)?;
+    let _ = before_a_change(Duration::ZERO);
+    let work = Work::with_these_rights(setup)?;
+    Work::end(admin::clear(&work.computer, &work.setup), work.strings.admin_not_changed)
 }
 
 pub fn secrets(folder: Option<&Path>) -> Result<()> {

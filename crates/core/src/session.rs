@@ -21,7 +21,7 @@ use crate::strings::Strings;
 use crate::tools::{Access, Call, Group, Output, Part, Tool};
 use crate::turn::Turns;
 use crate::update::Updates;
-use crate::{Cancel, Error, ErrorKind, Result, lock, tools};
+use crate::{Cancel, Error, ErrorKind, Result, admin, lock, tools};
 
 pub const STOPPED: &str = "The user pressed Stop. Do not continue on the desktop. Tell the user what was done and what was not. \
 To let you work again, the user turns this server off and on in the MCP menu.";
@@ -112,7 +112,7 @@ impl Session {
     }
 
     /// Enough to tell sessions apart in the log.
-    fn short_id(&self) -> &str {
+    pub(crate) fn short_id(&self) -> &str {
         self.id.get(..8).unwrap_or(&self.id)
     }
 
@@ -163,6 +163,8 @@ impl Drop for Work {
     }
 }
 
+pub type OpenWindow = Box<dyn Fn() -> Result<()> + Send + Sync>;
+
 pub struct Hub {
     pub config: Config,
     pub strings: &'static Strings,
@@ -183,6 +185,10 @@ pub struct Hub {
     clipboard_from: Mutex<Option<String>>,
     /// Set by a program that can replace itself.
     pub updates: OnceLock<Updates>,
+    /// Opens the window in which the user chooses the mode. Set by a program that is installed.
+    pub mode_window: Mutex<Option<OpenWindow>>,
+    /// Set by a program that the user gave administrator rights.
+    pub given: OnceLock<admin::Given>,
 }
 
 /// Not always the same, so a ref from before a restart is most likely unknown afterwards.
@@ -214,7 +220,8 @@ impl Hub {
             let this = this.clone();
             presence.on_stop(Arc::new(move || {
                 if let Some(hub) = this.upgrade() {
-                    hub.stop_all();
+                    // Comes from a thread of the window with the stop button.
+                    admin::as_usual(|| hub.stop_all());
                 }
             }));
             Self {
@@ -233,6 +240,8 @@ impl Hub {
                 question_open: AtomicBool::new(false),
                 clipboard_from: Mutex::default(),
                 updates: OnceLock::new(),
+                mode_window: Mutex::default(),
+                given: OnceLock::new(),
             }
         });
         // From the start on and not only once they are filled in, because other programs can show the same text too.

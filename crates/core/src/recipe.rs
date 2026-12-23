@@ -9,7 +9,9 @@ use std::sync::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::admin::as_administrator;
 use crate::strings::plain;
+use crate::update::fingerprint;
 use crate::{Error, ErrorKind, Result, lock};
 
 const MOST_RECIPES: usize = 200;
@@ -114,6 +116,12 @@ impl Step {
             if all().count() == 0 || all().any(|text| is_blank(text)) {
                 return Err(invalid("expect needs a text, name or title, and none of them may be empty."));
             }
+        }
+        // Every program of the user can change a recipe, and nobody is asked again before it is done.
+        if passing(&self.args, &|key| key == "admin").is_some() {
+            return Err(invalid(
+                "A recipe starts nothing with administrator rights, so leave admin out. Start that program with desktop_launch before the recipe.",
+            ));
         }
         // Moving a window is the only step whose places do not depend on what is there.
         let moves = self.tool == "desktop_window";
@@ -400,22 +408,31 @@ pub fn check_name(name: &str) -> Result<String> {
 }
 
 /// The folder with one file for each recipe.
-pub struct Shelf(PathBuf);
+pub struct Shelf {
+    folder: PathBuf,
+    sealed: Option<PathBuf>,
+}
 
 /// Two sessions must not write at once.
 static WRITING: Mutex<()> = Mutex::new(());
 
 impl Shelf {
     pub fn new(data_dir: &Path) -> Self {
-        Self(data_dir.join("recipes"))
+        Self { folder: data_dir.join("recipes"), sealed: None }
+    }
+
+    /// For a server with administrator rights. Every program of the user can change a recipe, but only administrators this
+    /// file. It says what the server saved itself, and nothing else can be run.
+    pub fn sealed_in(self, sealed: Option<PathBuf>) -> Self {
+        Self { sealed, ..self }
     }
 
     fn file(&self, name: &str) -> PathBuf {
-        self.0.join(format!("{name}.json"))
+        self.folder.join(format!("{name}.json"))
     }
 
     pub fn names(&self) -> Result<Vec<String>> {
-        let entries = match fs::read_dir(&self.0) {
+        let entries = match fs::read_dir(&self.folder) {
             Ok(entries) => entries,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => return Err(Error::new(ErrorKind::Failed, format!("The recipes could not be read: {e}."))),
@@ -443,16 +460,16 @@ impl Shelf {
         if !known && names.len() >= MOST_RECIPES {
             return Err(invalid(format!("There are {MOST_RECIPES} recipes, which is the most. Write over one that is no longer needed.")));
         }
-        fs::create_dir_all(&self.0).map_err(not_saved)?;
-        // Written next to it first, so a crash leaves the old one whole.
-        let (file, new) = (self.file(&name), self.0.join(format!("{name}.new")));
-        let written = File::create(&new).and_then(|mut file| {
-            file.write_all(text.as_bytes())?;
-            file.sync_all()
-        });
-        if let Err(e) = written.and_then(|()| fs::rename(&new, &file)) {
-            let _ = fs::remove_file(&new);
-            return Err(not_saved(e));
+        fs::create_dir_all(&self.folder).map_err(not_saved)?;
+        write_whole(&self.file(&name), text.as_bytes()).map_err(not_saved)?;
+        if let Some(sealed) = &self.sealed {
+            as_administrator(|| seal(sealed, &name, &text)).map_err(|e| {
+                let text = format!(
+                    "The recipe was saved, but not noted as saved by Zerzura itself: {e}. It cannot be run like that. Save it again with \
+                     replace: true."
+                );
+                Error::new(ErrorKind::Failed, text)
+            })?;
         }
         Ok(known)
     }
@@ -460,23 +477,75 @@ impl Shelf {
     /// Looks at everything again: the file may have been changed by hand.
     pub fn load(&self, name: &str) -> Result<Recipe> {
         let name = check_name(name)?;
-        let damaged =
-            |why: String| Error::new(ErrorKind::Failed, format!("The recipe {name} is damaged: {why} Save it again with replace."));
+        parsed(&name, &self.read(&name)?)
+    }
+
+    /// For doing its steps. See [`Shelf::sealed_in`].
+    pub fn load_to_run(&self, name: &str) -> Result<Recipe> {
+        let name = check_name(name)?;
+        // Read only once: another program could change it between two looks.
+        let text = self.read(&name)?;
+        let is_sealed = |sealed: &PathBuf| seal_of(&name, &text).is_ok_and(|seal| seals(sealed).get(&name) == Some(&seal));
+        if !self.sealed.as_ref().is_none_or(is_sealed) {
+            let message = format!(
+                "The recipe {name} was changed since it was saved, or it was saved without administrator rights. No step was done. Every \
+                 program of the user can change a recipe. So look at each step with recipe_list, and save it again with recipe_save and \
+                 replace: true, but only when all of them belong to your task. Or do the steps directly."
+            );
+            return Err(Error::new(ErrorKind::Denied, message));
+        }
+        parsed(&name, &text)
+    }
+
+    fn read(&self, name: &str) -> Result<String> {
         let mut text = String::new();
-        match File::open(self.file(&name)).and_then(|file| file.take(MOST_BYTES as u64 + 1).read_to_string(&mut text)) {
+        match File::open(self.file(name)).and_then(|file| file.take(MOST_BYTES as u64 + 1).read_to_string(&mut text)) {
             Ok(_) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 return Err(Error::new(ErrorKind::NotFound, format!("There is no recipe {name}. See recipe_list.")));
             }
-            Err(e) => return Err(damaged(format!("{e}."))),
+            Err(e) => return Err(damaged(name, &format!("{e}."))),
         }
-        if text.len() > MOST_BYTES {
-            return Err(damaged("it is too large.".into()));
-        }
-        let recipe: Recipe = serde_json::from_str(&text).map_err(|e| damaged(format!("{e}.")))?;
-        recipe.check().map_err(|e| damaged(e.message))?;
-        Ok(recipe)
+        if text.len() > MOST_BYTES { Err(damaged(name, "it is too large.")) } else { Ok(text) }
     }
+}
+
+fn damaged(name: &str, why: &str) -> Error {
+    Error::new(ErrorKind::Failed, format!("The recipe {name} is damaged: {why} Save it again with replace."))
+}
+
+fn parsed(name: &str, text: &str) -> Result<Recipe> {
+    let recipe: Recipe = serde_json::from_str(text).map_err(|e| damaged(name, &format!("{e}.")))?;
+    recipe.check().map_err(|e| damaged(name, &e.message))?;
+    Ok(recipe)
+}
+
+/// Written next to it first, so a crash leaves the old one whole.
+fn write_whole(file: &Path, contents: &[u8]) -> io::Result<()> {
+    let new = file.with_extension("new");
+    let written = File::create(&new).and_then(|mut file| {
+        file.write_all(contents)?;
+        file.sync_all()
+    });
+    written.and_then(|()| fs::rename(&new, file)).inspect_err(|_| {
+        let _ = fs::remove_file(&new);
+    })
+}
+
+/// Stands for a recipe under this name. A name has no line break.
+fn seal_of(name: &str, text: &str) -> io::Result<String> {
+    fingerprint(format!("{name}\n{text}").as_bytes())
+}
+
+/// The name of each recipe and its [`seal_of`]. What cannot be read seals nothing.
+fn seals(file: &Path) -> BTreeMap<String, String> {
+    fs::read(file).ok().and_then(|text| serde_json::from_slice(&text).ok()).unwrap_or_default()
+}
+
+fn seal(file: &Path, name: &str, text: &str) -> io::Result<()> {
+    let mut seals = seals(file);
+    seals.insert(name.to_owned(), seal_of(name, text)?);
+    write_whole(file, &serde_json::to_vec(&seals)?)
 }
 
 #[cfg(test)]
@@ -737,5 +806,41 @@ mod tests {
             let error = shelf.load("letter").unwrap_err();
             assert!(error.kind == ErrorKind::Failed && error.message.contains("damaged") && error.message.contains(why), "{error}");
         }
+    }
+
+    #[test]
+    fn what_is_run_is_what_was_compared() {
+        let room = Room::new("sealed");
+        let shelf = Shelf::new(&room.0).sealed_in(Some(room.0.join("sealed.json")));
+        let (saved, planted) = (recipe(json!([click("Print")])), recipe(json!([click("Delete")])));
+        shelf.save("letter", &saved, false).unwrap();
+        let file = shelf.file("letter");
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let (mut run, mut refused) = (0, 0);
+        std::thread::scope(|scope| {
+            // Another program that puts something else there again and again.
+            scope.spawn(|| {
+                let texts = [&planted, &saved].map(|recipe| serde_json::to_string_pretty(recipe).unwrap());
+                for text in texts.iter().cycle() {
+                    if done.load(std::sync::atomic::Ordering::Relaxed) {
+                        break;
+                    }
+                    fs::write(room.0.join("other"), text).and_then(|()| fs::rename(room.0.join("other"), &file)).unwrap();
+                }
+            });
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while (run < 1000 || refused < 1000) && std::time::Instant::now() < end {
+                match shelf.load_to_run("letter") {
+                    Ok(recipe) if recipe == saved => run += 1,
+                    Ok(_) => break,
+                    Err(e) => {
+                        assert_eq!(e.kind, ErrorKind::Denied);
+                        refused += 1;
+                    }
+                }
+            }
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+        assert!(run >= 1000 && refused >= 1000, "{run} {refused}");
     }
 }

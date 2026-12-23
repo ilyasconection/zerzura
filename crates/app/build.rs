@@ -16,7 +16,7 @@ fn main() {
         .set("FileDescription", "Zerzura")
         .set("OriginalFilename", "zerzura.exe")
         .set("InternalName", "zerzura")
-        .set("LegalCopyright", "MIT License");
+        .set("LegalCopyright", "Copyright 2026 ilyasconection, Apache License 2.0");
     if let Err(e) = resource.compile() {
         panic!("The icon and the manifest could not be added: {e}. This needs windres or rc.exe.");
     }

@@ -6,7 +6,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::platform::Rect;
-use crate::{Cancel, Error, ErrorKind, Result, lock};
+use crate::{Cancel, Error, ErrorKind, Result, admin, lock};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
@@ -150,7 +150,10 @@ impl Light {
     pub fn new(presence: Arc<dyn Presence>, hold: Duration) -> Self {
         let shared = Arc::new(Shared { presence, board: Mutex::default(), changed: Condvar::new(), hold });
         let keeper = shared.clone();
-        thread::spawn(move || keeper.keep_in_step());
+        thread::spawn(move || {
+            admin::usual_from_here_on();
+            keeper.keep_in_step();
+        });
         Self(shared)
     }
 

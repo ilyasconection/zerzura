@@ -9,7 +9,7 @@ use std::cell::Cell;
 #[cfg(windows)]
 pub use live::{Finding, findings};
 #[cfg(windows)]
-pub(crate) use live::{Watcher, Watching, command_line, hide_from_capture};
+pub(crate) use live::{Watcher, Watching, command_line, hide_from_capture, programs};
 
 /// Remembers what Windows granted. What it turned down is asked for again.
 #[derive(Default)]
@@ -133,6 +133,7 @@ pub fn without_names(line: &str) -> Option<String> {
 
 #[cfg(windows)]
 mod live {
+    use std::ffi::c_void;
     use std::fmt;
     use std::fs::File;
     use std::io::{Read, Seek, SeekFrom};
@@ -144,14 +145,15 @@ mod live {
 
     use windows::Wdk::System::SystemServices::RtlGetVersion;
     use windows::Wdk::System::Threading::{NtQueryInformationProcess, ProcessCommandLineInformation};
-    use windows::Win32::Foundation::{HWND, UNICODE_STRING};
-    use windows::Win32::System::RemoteDesktop::*;
+    use windows::Win32::Foundation::{ERROR_PROC_NOT_FOUND, HANDLE, HWND, UNICODE_STRING};
+    use windows::Win32::System::RemoteDesktop::{ProcessIdToSessionId, WTS_PROCESS_INFOW};
     use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
     use windows::Win32::System::Threading::{GetCurrentProcessId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
     use windows::Win32::UI::WindowsAndMessaging::{SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE};
-    use windows::core::Owned;
+    use windows::core::{BOOL, Owned, s, w};
 
     use super::*;
+    use crate::{Function, look_up};
 
     /// A remote desktop program. To add one: name its file and tell how its processes and its log give a visitor away.
     struct Program {
@@ -340,23 +342,41 @@ mod live {
 
     /// All programs, with their file names.
     fn processes() -> Option<Vec<(u32, Desk, String)>> {
-        let (mut list, mut count, mut session) = (std::ptr::null_mut::<WTS_PROCESS_INFOW>(), 0, 0);
+        let mut session = 0;
+        unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session) }.ok()?;
+        let desk = |its: u32| match its {
+            _ if its == session => Desk::Ours,
+            0 => Desk::Service,
+            _ => Desk::OtherUser,
+        };
+        let name = |process: &WTS_PROCESS_INFOW| {
+            (!process.pProcessName.is_null()).then(|| String::from_utf16_lossy(unsafe { process.pProcessName.as_wide() }))
+        };
+        let found = |process: &WTS_PROCESS_INFOW| Some((process.ProcessId, desk(process.SessionId), name(process)?));
+        Some(programs(found).ok()?.into_iter().flatten().collect())
+    }
+
+    /// What `take` makes of each program that is running. The library for this is only looked up here, because it brings
+    /// another one along. See [`crate::admin::LoadConfiguration`].
+    pub(crate) fn programs<T>(take: impl Fn(&WTS_PROCESS_INFOW) -> T) -> windows::core::Result<Vec<T>> {
+        type Enumerate = unsafe extern "system" fn(HANDLE, u32, u32, *mut *mut WTS_PROCESS_INFOW, *mut u32) -> BOOL;
+        type Free = unsafe extern "system" fn(*mut c_void);
+        static FOUND: OnceLock<Option<(Enumerate, Free)>> = OnceLock::new();
+        let functions = FOUND.get_or_init(|| unsafe {
+            let enumerate = look_up(w!("wtsapi32.dll"), s!("WTSEnumerateProcessesW"))?;
+            let free = look_up(w!("wtsapi32.dll"), s!("WTSFreeMemory"))?;
+            Some((std::mem::transmute::<Function, Enumerate>(enumerate), std::mem::transmute::<Function, Free>(free)))
+        });
+        let (enumerate, free) = functions.ok_or_else(|| windows::core::Error::from(ERROR_PROC_NOT_FOUND.to_hresult()))?;
+        let (mut list, mut count) = (std::ptr::null_mut::<WTS_PROCESS_INFOW>(), 0);
         unsafe {
-            ProcessIdToSessionId(GetCurrentProcessId(), &mut session).ok()?;
-            WTSEnumerateProcessesW(None, 0, 1, &mut list, &mut count).ok()?;
+            enumerate(HANDLE::default(), 0, 1, &mut list, &mut count).ok()?;
             if list.is_null() {
-                return None;
+                return Ok(Vec::new());
             }
-            let desk = |its: u32| match its {
-                _ if its == session => Desk::Ours,
-                0 => Desk::Service,
-                _ => Desk::OtherUser,
-            };
-            let all = std::slice::from_raw_parts(list, count as usize).iter().filter(|process| !process.pProcessName.is_null());
-            let name = |process: &WTS_PROCESS_INFOW| String::from_utf16_lossy(process.pProcessName.as_wide());
-            let found = all.map(|process| (process.ProcessId, desk(process.SessionId), name(process))).collect();
-            WTSFreeMemory(list.cast());
-            Some(found)
+            let taken = std::slice::from_raw_parts(list, count as usize).iter().map(take).collect();
+            free(list.cast());
+            Ok(taken)
         }
     }
 
@@ -379,7 +399,8 @@ mod live {
     /// The end of a log. It is only looked through here, never kept.
     fn tail(folder: &str, file: &str) -> Option<String> {
         const MOST: u64 = 256 * 1024;
-        let mut log = File::open(PathBuf::from(std::env::var_os(folder)?).join(file)).ok()?;
+        let log = PathBuf::from(std::env::var_os(folder)?).join(file);
+        let mut log = zerzura_core::admin::as_usual(|| File::open(log)).ok()?;
         let length = log.metadata().ok()?.len();
         log.seek(SeekFrom::Start(length.saturating_sub(MOST))).ok()?;
         let mut bytes = Vec::new();

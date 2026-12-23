@@ -1,5 +1,5 @@
 use std::ffi::c_void;
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
 use std::os::windows::fs::OpenOptionsExt;
@@ -92,24 +92,44 @@ pub(crate) fn file_id(path: &Path) -> io::Result<FileId> {
     number(HANDLE(file.as_raw_handle()), path)
 }
 
-/// Tells an open file apart from all others. `path` is only needed for disks that number nothing.
-fn number(handle: HANDLE, path: &Path) -> io::Result<FileId> {
-    let told = |number: u128| number != 0 && number != u128::from(u64::MAX) && number != u128::MAX;
+fn is_told(number: u128) -> bool {
+    number != 0 && number != u128::from(u64::MAX) && number != u128::MAX
+}
 
-    // First the older of the two: it gives the same answer for a local path and for one through the network.
+fn short_number(handle: HANDLE) -> io::Result<FileId> {
     let mut about = BY_HANDLE_FILE_INFORMATION::default();
     unsafe { GetFileInformationByHandle(handle, &mut about) }.map_err(system)?;
-    let disk = about.dwVolumeSerialNumber.into();
     let number = (u128::from(about.nFileIndexHigh) << 32) | u128::from(about.nFileIndexLow);
-    if told(number) {
-        return Ok(FileId { disk, number });
-    }
-    let mut longer = FILE_ID_INFO::default();
+    Ok(FileId { disk: about.dwVolumeSerialNumber.into(), number })
+}
+
+fn long_number(handle: HANDLE) -> Option<FileId> {
+    let mut about = FILE_ID_INFO::default();
     let size = size_of::<FILE_ID_INFO>() as u32;
-    let found = unsafe { GetFileInformationByHandleEx(handle, FileIdInfo, (&raw mut longer).cast(), size) };
-    let number = u128::from_le_bytes(longer.FileId.Identifier);
-    if found.is_ok() && told(number) {
-        return Ok(FileId { disk, number });
+    unsafe { GetFileInformationByHandleEx(handle, FileIdInfo, (&raw mut about).cast(), size) }.ok()?;
+    let number = u128::from_le_bytes(about.FileId.Identifier);
+    is_told(number).then_some(FileId { disk: about.VolumeSerialNumber, number })
+}
+
+/// Tells an open file apart from all others, and fails when Windows has no number for it. The longer one comes first,
+/// because on some disks two files can have the same short one.
+pub(crate) fn exact_id(file: &File) -> io::Result<FileId> {
+    let handle = HANDLE(file.as_raw_handle());
+    match long_number(handle) {
+        Some(id) => Ok(id),
+        None => short_number(handle).and_then(|id| if is_told(id.number) { Ok(id) } else { Err(io::ErrorKind::Unsupported.into()) }),
+    }
+}
+
+/// Tells an open file apart from all others. `path` is only needed for disks that number nothing.
+fn number(handle: HANDLE, path: &Path) -> io::Result<FileId> {
+    // First the short one: it is the same for a local path and for one through the network.
+    let short = short_number(handle)?;
+    if is_told(short.number) {
+        return Ok(short);
+    }
+    if let Some(long) = long_number(handle) {
+        return Ok(FileId { disk: short.disk, number: long.number });
     }
     // There the path without links has to do.
     let mut real = vec![0; 33_000];
