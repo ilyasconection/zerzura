@@ -1096,6 +1096,10 @@ pub(crate) fn start_with_usual_rights(program: &Path, args: &[&str]) -> io::Resu
     if is_usual() {
         return admin::start_as_usual(program, &args.join(" "), STARTUPINFOW::default()).map_err(io::Error::from);
     }
+    // A thread that did not give them up. Every program of the user can replace this one, so it must not get them.
+    if admin::has_more_than_usual() {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
     in_background(program, args)
 }
 

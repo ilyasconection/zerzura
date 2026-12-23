@@ -498,7 +498,7 @@ To build for Windows on Linux, add `--target x86_64-pc-windows-gnu` to the secon
 | `crates/app` | `zerzura.exe`: the commands, and where the two come together |
 
 To release a version, raise `version` in `Cargo.toml` and put two files in the source folder: `zerzura.exe`, and
-`zerzura.json` with `{"version": "3.2.0", "sha256": "<of zerzura.exe>"}`. The next time a client connects, an installed copy
+`zerzura.json` with `{"version": "3.2.1", "sha256": "<of zerzura.exe>"}`. The next time a client connects, an installed copy
 offers the update.
 
 ## License

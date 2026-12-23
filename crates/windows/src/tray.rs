@@ -16,6 +16,7 @@ use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, PCWSTR, w};
+use zerzura_core::admin;
 use zerzura_core::install::Setup;
 use zerzura_core::mode::Mode;
 use zerzura_core::strings::Strings;
@@ -50,6 +51,7 @@ impl Tray {
         thread::Builder::new()
             .name("tray".into())
             .spawn(move || {
+                admin::usual_from_here_on();
                 let _end = end;
                 if let Ok(icon) = Icon::new(program, strings, mode) {
                     let _ = ready.send(icon.window.0 as isize);
