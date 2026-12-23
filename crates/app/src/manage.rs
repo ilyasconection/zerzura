@@ -103,9 +103,17 @@ pub fn uninstall(quiet: bool) -> Result<()> {
     Ok(())
 }
 
-pub fn mode() -> Result<()> {
+/// Asks for the mode, or changes to the one that was picked already.
+pub fn mode(wanted: Option<Mode>) -> Result<()> {
     let work = Work::new()?;
-    let changed = Work::end(install::change_mode(&work.computer, &work.setup), work.strings.mode_not_changed)?;
+    let changed = match wanted {
+        Some(wanted) => install::switch_mode(&work.computer, &work.setup, wanted),
+        None => install::change_mode(&work.computer, &work.setup),
+    };
+    let changed = Work::end(changed, work.strings.mode_not_changed)?;
+    if wanted.is_some() && changed.not_back.is_none() {
+        return Ok(());
+    }
     let now = if changed.to == Some(Mode::Bypass) { work.strings.now_bypass } else { work.strings.now_safe };
     work.tell_change(changed, now, work.strings.mode_not_changed);
     Ok(())

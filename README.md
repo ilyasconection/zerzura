@@ -66,9 +66,14 @@ SDKs, and `mcp-remote`. The other settings under [Connect a client](#connect-a-c
 
 ## Safe or Bypass
 
-You choose this when you install. To change it later, run `zerzura mode`, or tell your assistant "switch to Bypass" or
-"switch to Safe". The assistant then uses the tool `zerzura_mode`, and Zerzura shows its own window on your screen. Only
-your click in that window changes the mode: the assistant cannot choose. The connection drops for a moment and comes back.
+You choose this when you install. To change it later, click the Zerzura icon next to the clock and pick the other mode.
+Safe is on at once. Bypass asks you once more. The connection drops for a moment and comes back.
+
+Windows may keep the icon behind the small arrow next to the clock. Drag it to the taskbar to always see it.
+
+You can also tell your assistant "switch to Bypass" or "switch to Safe". It then uses the tool `zerzura_mode`, and Zerzura
+shows its own window on your screen. Either way only your click changes the mode: the assistant can use neither the menu
+nor the window.
 
 | | Safe (recommended) | Bypass. **Caution!** |
 |---|---|---|
@@ -153,6 +158,8 @@ Its files are in `%LOCALAPPDATA%\Zerzura`:
 |---|---|
 | `zerzura install` | Install, or replace the version that is there. A double click does the same |
 | `zerzura mode` | Choose between Safe and Bypass |
+| `zerzura mode safe` | Change to Safe |
+| `zerzura mode bypass` | Change to Bypass. It asks you first |
 | `zerzura admin on` | Allow [administrator rights](#administrator-rights). Only with Bypass |
 | `zerzura admin off` | Take that permission back |
 | `zerzura secrets <folder>` | Keep the passwords in this folder. See [Passwords](#passwords) |
@@ -491,7 +498,7 @@ To build for Windows on Linux, add `--target x86_64-pc-windows-gnu` to the secon
 | `crates/app` | `zerzura.exe`: the commands, and where the two come together |
 
 To release a version, raise `version` in `Cargo.toml` and put two files in the source folder: `zerzura.exe`, and
-`zerzura.json` with `{"version": "3.1.0", "sha256": "<of zerzura.exe>"}`. The next time a client connects, an installed copy
+`zerzura.json` with `{"version": "3.2.0", "sha256": "<of zerzura.exe>"}`. The next time a client connects, an installed copy
 offers the update.
 
 ## License

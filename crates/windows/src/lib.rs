@@ -28,12 +28,16 @@ mod screen;
 mod secrets;
 #[cfg(any(windows, test))]
 mod sign;
+#[cfg(windows)]
+mod tray;
 
 #[cfg(windows)]
 #[doc(hidden)]
 pub use record::start_times;
 #[cfg(windows)]
 pub use sign::Sign;
+#[cfg(windows)]
+pub use tray::Tray;
 
 /// The Windows desktop of the signed-in user.
 #[cfg(windows)]

@@ -861,10 +861,16 @@ fn is_installed(setup: &Setup) -> bool {
     is_me(setup.program()) || setup.closed_program().is_some_and(is_me)
 }
 
+/// Whether this is the installed program, with the settings that belong to it.
+pub(crate) fn is_the_installed_server(setup: &Setup, settings: &Path) -> bool {
+    let same = || Some(fs::canonicalize(settings).ok()? == fs::canonicalize(setup.settings()).ok()?);
+    is_installed(setup) && same() == Some(true)
+}
+
 /// Opens the window in which the user chooses the mode, in a program of its own, because the server ends before it
 /// shows. Only for the server that is installed: the choice would not count for any other one.
 pub fn mode_window(setup: &Setup, settings: &Path) -> Option<OpenWindow> {
-    let is_ours = is_installed(setup) && fs::canonicalize(settings).ok()? == fs::canonicalize(setup.settings()).ok()?;
+    let is_ours = is_the_installed_server(setup, settings);
     let program = setup.program();
     let open = move || {
         start_with_usual_rights(&program, &["mode"])
@@ -1086,7 +1092,7 @@ pub fn finish(setup: &Setup) -> Result<Finished> {
 }
 
 /// None of the arguments may hold a space.
-fn start_with_usual_rights(program: &Path, args: &[&str]) -> io::Result<()> {
+pub(crate) fn start_with_usual_rights(program: &Path, args: &[&str]) -> io::Result<()> {
     if is_usual() {
         return admin::start_as_usual(program, &args.join(" "), STARTUPINFOW::default()).map_err(io::Error::from);
     }

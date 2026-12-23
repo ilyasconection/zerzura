@@ -63,7 +63,7 @@ fn main() -> ExitCode {
         #[cfg(windows)]
         Command::Uninstall { quiet } => manage::uninstall(quiet),
         #[cfg(windows)]
-        Command::Mode => manage::mode(),
+        Command::Mode { wanted } => manage::mode(wanted),
         #[cfg(windows)]
         Command::Secrets { folder } => manage::secrets(folder.as_deref()),
         #[cfg(windows)]
@@ -114,6 +114,8 @@ fn serve(settings: &Path, fake: bool) -> Result<()> {
         let setup = setup(VERSION)?;
         zerzura_core::admin::may_serve(&Computer::new(&setup)?, &setup, &config)?;
     }
+    #[cfg(windows)]
+    let (mode, language) = (config.mode, config.language.clone());
     let (platform, presence) = if fake { pretend()? } else { desktop(&config, has_rights)? };
     let listener = listen(&config.host, config.port)?;
     let hub = Hub::new(config, platform, presence, tools::all());
@@ -138,6 +140,8 @@ fn serve(settings: &Path, fake: bool) -> Result<()> {
         *hub.mode_window.lock().unwrap_or_else(PoisonError::into_inner) = zerzura_windows::install::mode_window(&setup(VERSION)?, settings);
     }
     #[cfg(windows)]
+    let tray = if fake { None } else { zerzura_windows::Tray::new(&setup(VERSION)?, settings, mode, &language) };
+    #[cfg(windows)]
     let ending = zerzura_windows::install::Ending::new()?;
     let server = Server::start(hub, listener).map_err(|e| Error::new(ErrorKind::Failed, format!("Could not start: {e}.")))?;
     println!("Zerzura listens on http://{}/mcp", server.address);
@@ -148,6 +152,7 @@ fn serve(settings: &Path, fake: bool) -> Result<()> {
     #[cfg(windows)]
     {
         ending.wait();
+        drop(tray);
         // Cancels all work and waits for it, so no key stays down and no file is left half written.
         drop(server);
         Ok(())

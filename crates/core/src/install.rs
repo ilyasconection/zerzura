@@ -401,10 +401,19 @@ pub fn uninstall(system: &dyn System, setup: &Setup) -> Result<Vec<String>> {
 
 /// Asks the user for the mode.
 pub fn change_mode(system: &dyn System, setup: &Setup) -> Result<Changed<Mode>> {
+    set_mode(system, setup, |work, settings| work.ask_for_mode(settings))
+}
+
+/// Changes to the mode that was picked already. Still asks the user before Bypass, because every program can ask for this.
+pub fn switch_mode(system: &dyn System, setup: &Setup, wanted: Mode) -> Result<Changed<Mode>> {
+    set_mode(system, setup, |work, settings| if wanted == Mode::Safe { Some(Mode::Safe) } else { work.ask_about_bypass(settings) })
+}
+
+fn set_mode(system: &dyn System, setup: &Setup, choose: impl Fn(&Work, &Settings) -> Option<Mode>) -> Result<Changed<Mode>> {
     let work = Work { system, setup };
     let mut left = None;
     let mut changed = work.change(|work, mut settings| {
-        let mode = work.ask_for_mode(&settings);
+        let mode = choose(work, &settings);
         mode.map_or(Ok(()), |mode| work.save_mode(&mut settings, mode))?;
         if mode == Some(Mode::Safe) {
             // While nobody else can start the copy with administrator rights, which would take itself away at the same time.
@@ -742,6 +751,11 @@ impl Work<'_> {
         if self.system.pick(&which)? == 0 {
             return Some(Mode::Safe);
         }
+        self.ask_about_bypass(settings)
+    }
+
+    fn ask_about_bypass(&self, settings: &Settings) -> Option<Mode> {
+        let strings = Strings::of(text(settings, "language").unwrap_or_default());
         let choices = vec![(strings.keep_safe, ""), (strings.turn_on_bypass, "")];
         let sure = Pick { title: strings.caution, text: strings.sure_about_bypass.into(), choices, warning: true };
         Some(if self.system.pick(&sure)? == 1 { Mode::Bypass } else { Mode::Safe })
@@ -2071,6 +2085,27 @@ pub(crate) mod tests {
         assert_eq!(change(&[Some(1), Some(0)]), (Some(Mode::Safe), "safe".into(), false));
         assert_eq!(change(&[Some(1), Some(1)]), (Some(Mode::Bypass), "bypass".into(), true));
         assert_eq!(change(&[Some(0)]), (Some(Mode::Safe), "safe".into(), false));
+    }
+
+    #[test]
+    fn a_mode_that_was_picked_already_asks_only_before_bypass() {
+        let fake = Fake::with_program("safe");
+        fake.change(|inside| inside.files.remove(&consent::file(&setup().settings())));
+        let switch = |wanted, picks: &[Option<usize>]| {
+            fake.change(|inside| {
+                inside.picks = picks.iter().copied().collect();
+                inside.picked.clear();
+            });
+            let Changed { to, not_back } = switch_mode(&fake, &setup(), wanted).unwrap();
+            assert!(not_back.is_none(), "{not_back:?}");
+            assert_eq!(fake.answers().as_deref(), Some("version 3.0.0"));
+            let asked = fake.change(|inside| inside.picked.iter().map(|pick| pick.title).collect::<Vec<_>>());
+            (to, fake.mode().unwrap(), fake.agreed(), asked)
+        };
+        assert_eq!(switch(Mode::Bypass, &[None]), (None, "safe".into(), false, vec!["Caution!"]));
+        assert_eq!(switch(Mode::Bypass, &[Some(0)]), (Some(Mode::Safe), "safe".into(), false, vec!["Caution!"]));
+        assert_eq!(switch(Mode::Bypass, &[Some(1)]), (Some(Mode::Bypass), "bypass".into(), true, vec!["Caution!"]));
+        assert_eq!(switch(Mode::Safe, &[]), (Some(Mode::Safe), "safe".into(), false, vec![]));
     }
 
     #[test]

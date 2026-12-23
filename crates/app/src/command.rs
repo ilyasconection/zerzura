@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 
 use zerzura_core::install::Wishes;
+use zerzura_core::mode::Mode;
 use zerzura_core::{Error, ErrorKind, Result, admin};
 
 pub const HELP: &str = "Usage:
@@ -15,6 +16,8 @@ pub const HELP: &str = "Usage:
       --quiet                 Show a window only when something goes wrong or has to be answered
   zerzura uninstall [--quiet] Remove it. The settings and the key stay
   zerzura mode                Choose between Safe and Bypass
+  zerzura mode safe           Change to Safe
+  zerzura mode bypass         Change to Bypass. It asks you first
   zerzura admin on            Allow your assistant to use administrator rights, in Bypass only
   zerzura admin off           Take them away again
   zerzura secrets <folder>    Keep the passwords in this folder, for your assistant to use without seeing them
@@ -33,7 +36,9 @@ pub enum Command {
     Uninstall {
         quiet: bool,
     },
-    Mode,
+    Mode {
+        wanted: Option<Mode>,
+    },
     /// Whether the assistant may use administrator rights.
     Admin {
         on: bool,
@@ -84,6 +89,14 @@ pub fn parse(args: &[String]) -> Result<Command> {
             _ => Err(wrong("secrets needs one folder, or --off.")),
         };
     }
+    if name == "mode" {
+        return match options {
+            [] => Ok(Command::Mode { wanted: None }),
+            [safe] if safe == "safe" => Ok(Command::Mode { wanted: Some(Mode::Safe) }),
+            [bypass] if bypass == "bypass" => Ok(Command::Mode { wanted: Some(Mode::Bypass) }),
+            _ => Err(wrong("mode needs safe, bypass, or nothing.")),
+        };
+    }
     if name == "admin" {
         return match options {
             [on] if on == "on" => Ok(Command::Admin { on: true }),
@@ -124,7 +137,6 @@ pub fn parse(args: &[String]) -> Result<Command> {
     Ok(match name.as_str() {
         "install" => Command::Install { wishes, quiet },
         "uninstall" => Command::Uninstall { quiet },
-        "mode" => Command::Mode,
         "finish" => Command::Finish,
         admin::CLEAR => Command::AdminClear,
         admin::HELPER => Command::Open,
@@ -163,7 +175,10 @@ mod tests {
         };
         assert_eq!(read(line).unwrap(), Command::Install { wishes, quiet: true });
         assert_eq!(read("uninstall --quiet").unwrap(), Command::Uninstall { quiet: true });
-        assert_eq!((read("mode").unwrap(), read("finish").unwrap()), (Command::Mode, Command::Finish));
+        assert_eq!(read("finish").unwrap(), Command::Finish);
+        for (line, wanted) in [("mode", None), ("mode safe", Some(Mode::Safe)), ("mode bypass", Some(Mode::Bypass))] {
+            assert_eq!(read(line).unwrap(), Command::Mode { wanted });
+        }
         assert_eq!(read("serve --fake --config c").unwrap(), Command::Serve { settings: folder.join("c"), fake: true });
         assert_eq!(read("serve --config c").unwrap(), Command::Serve { settings: folder.join("c"), fake: false });
         assert_eq!(read("keep --config c").unwrap(), Command::Keep { settings: folder.join("c") });
@@ -191,7 +206,8 @@ mod tests {
             ("install --port 0", "not a port"),
             ("install --port 65536", "not a port"),
             ("uninstall --port 1", "no uninstall --port"),
-            ("mode bypass", "no mode bypass"),
+            ("mode Bypass", "needs safe, bypass, or nothing"),
+            ("mode bypass now", "needs safe, bypass, or nothing"),
             ("admin", "needs on or off"),
             ("admin yes", "needs on or off"),
             ("admin on --quiet", "needs on or off"),
