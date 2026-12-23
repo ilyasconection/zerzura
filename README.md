@@ -5,7 +5,7 @@
 ![Windows 10 and 11](https://img.shields.io/badge/Windows-10%20%7C%2011-165c61?style=for-the-badge)
 ![Any MCP client](https://img.shields.io/badge/MCP-any%20client-1d2350?style=for-the-badge)
 ![Any AI model with tool calling](https://img.shields.io/badge/AI%20model-your%20choice-e2a233?style=for-the-badge)
-![Node.js 20 or newer](https://img.shields.io/badge/Node.js-20%2B-b4583a?style=for-the-badge)
+![Written in Rust](https://img.shields.io/badge/Rust-one%20.exe-b4583a?style=for-the-badge)
 ![MIT license](https://img.shields.io/badge/license-MIT-165c61?style=for-the-badge)
 
 **Let the AI you already use work in the Windows apps it could never reach.**
@@ -15,10 +15,14 @@ explain that work, but it cannot do it. Zerzura closes that gap: it is an MCP se
 the keyboard and the screen of your Windows desktop. That is real access, so use it with care: you turn it on, and you
 can stop it at any time.
 
+> [!CAUTION]
+> While Zerzura is on, the assistant can read, send, overwrite and delete what you can. Private data can leak, and work
+> can be lost for good. **Stay at the screen and watch what it does.** Read [Use it with care](#use-it-with-care) first.
+
 <img src="assets/overview.svg" width="100%" alt="Any MCP client connects to Zerzura, which works in Windows apps, your browser, files and on-screen questions">
 
-[What it can do](#what-it-can-do) | [Works with](#works-with-the-ai-you-choose) | [Limits](#limits) |
-[Install](#install) | [Connect](#connect-a-client) | [Stop it](#stop-it) | [Tools](#tools) | [Security](#security) |
+[What it can do](#what-it-can-do) | [Works with](#works-with-the-ai-you-choose) | [Safe or Bypass](#safe-or-bypass) | [Limits](#limits) |
+[Use it with care](#use-it-with-care) | [Install](#install) | [Connect](#connect-a-client) | [Stop it](#stop-it) | [Tools](#tools) | [Security](#security) |
 [How it works](#how-it-works) | [Development](#development)
 
 ## What it can do
@@ -28,13 +32,15 @@ can stop it at any time.
 | **Apps** | Opens apps, reads windows, clicks, types, drags, scrolls, uses menus and shortcuts | Enter orders in an accounting program that has no API |
 | **Web** | Works in your own browser, with the sites you are signed in to | Download a report, fill in a form, upload files |
 | **Files** | Lists and copies files, and puts them on the clipboard, without File Explorer | Collect files in one folder, paste them into a chat |
-| **Several steps at once** | Sends a series of steps in one call, and can stop at the first error | Fill in a whole form in one go |
-| **Screen** | Takes screenshots, reads and dismisses notifications, moves and resizes windows | Check the result before it goes on |
-| **Clipboard** | Reads and writes the clipboard | Move data from one app to another |
+| **Several steps at once** | Does a series of steps in one call, and shows the result | Fill in a whole form in one go |
+| **Recipes** | Keeps steps that worked, and does them again with other data | Enter the next 40 invoices the same way |
+| **Text in pictures** | Reads what is drawn on the screen and is not an element | A chart, a scan, a remote session |
+| **Recording** | Records one window as a video, with the clicks as data beside it | Make a tutorial |
 | **Questions** | Shows a question on your screen, or reads it aloud, and waits | "Two customers have this name. Which one?" |
 | **Stop** | A stop button on the screen and a keyboard shortcut | Take over at once |
 
-You switch all of it on or off in one place.
+You switch all of it on or off in one place. Several assistants can use it: they take turns, so they do not get in each
+other's way.
 
 ## Works with the AI you choose
 
@@ -51,78 +57,111 @@ of model is up to your client: Claude, GPT, Gemini, or a model on your own compu
 |---|---|
 | The same Windows PC | `http://127.0.0.1:8791/mcp` |
 | A Docker container on that PC | `http://host.docker.internal:8791/mcp` |
-| A virtual machine or another computer | The address of the PC. Install with `-BindAddress`, and read [Security](#security) first |
+| A virtual machine or another computer | The address of the PC. Install with `--host`, and read [Security](#security) first |
 | A chat website in the cloud | Not possible directly: it cannot reach your PC, and Zerzura should not be put on the internet |
 
 **Tested:** real work with Claude Code; connecting with Codex CLI, Gemini CLI, the official JavaScript and Python MCP
 SDKs, and `mcp-remote`. The other settings under [Connect a client](#connect-a-client) follow the documentation of each client.
 
+## Safe or Bypass
+
+You choose this when you install, and you can change it with `zerzura mode`. Only a click at the computer changes it: the
+assistant cannot.
+
+| | Safe (recommended) | Bypass. **Caution!** |
+|---|---|---|
+| Everyday steps | Done at once | Done at once |
+| Pay, delete, send, install, change security, replace files | Asks you on the screen first | Done at once |
+
+Safe goes by what the assistant says a step does, by what the button is called, and by which program is opened. That
+catches the usual cases. **It is a net, not a guarantee.** A small mark on the stop button shows that Bypass is on.
+
 ## Limits
 
 | Zerzura cannot | Why, or what to do |
 |---|---|
-| Run on macOS or Linux | It controls a Windows desktop only |
+| Run on macOS or Linux | Not yet. It controls a Windows desktop only |
 | Work while the PC is locked, asleep or signed out | It needs the desktop you see. Keep the PC awake |
 | Control apps that run as administrator, or answer a UAC prompt | Windows blocks this. Do that step yourself |
 | Use `Ctrl+Alt+Delete` | Windows blocks this too |
+| Solve a captcha | A captcha asks whether you are a person, so it is yours. The assistant calls you, then goes on |
 | Leave the mouse to you | You share one mouse and keyboard, so let it finish or press stop |
-| Read every app equally well | Games, drawing areas and remote sessions show Windows few or no elements. What is left is a screenshot and a click on a position, which is less exact |
-| Undo what it did | Check important steps, and have it ask you first |
+| Read every app equally well | Games, drawing areas and remote sessions show Windows few or no elements. There it reads the text in the picture, which is less exact |
+| Undo what it did | Check important steps |
 | Delete files with its file tools | Deliberate. It can still delete in an app, as you can |
 | Work on its own | It has no AI model and no schedule. Your client decides what happens and when |
 
 Good to know:
 
-- The first look at a browser window can take 10 to 25 seconds. After that it is faster.
-- An action that takes longer than 3 minutes is stopped. A question waits up to 15 minutes.
-- One copy holds up to 20,000 files.
-- Smart App Control, on some new Windows 11 PCs, can block the desktop engine because it is not signed.
+- Text in pictures is read by Windows itself, and needs a Windows language that can do that, such as English (United
+  States). Digits and signs can be wrong: check numbers in another way before you use them.
+- A web page that was covered since it was opened is not complete. The assistant has to bring it to the front first.
+- A call that takes longer than 3 minutes is stopped. A question waits up to 15 minutes.
+- One copy holds up to 20,000 files. A recording has no sound and lasts 30 minutes at most.
+- Zerzura is not signed. SmartScreen or Smart App Control can warn about it, or block it.
 - An AI makes mistakes. Start with work that is easy to check and easy to correct.
+
+## Use it with care
+
+You are responsible for what the assistant does on your computer. A mistake, a misread screen or a trick in a web page
+is enough to cause real damage.
+
+| What can go wrong | What to do |
+|---|---|
+| **Private data leaks.** Everything the assistant reads, screenshots included, goes to the AI provider behind your client | Close password managers, private chats, banking and customer data you do not need for the task |
+| **Something is sent to the wrong person** | Read the recipient and the text yourself before anything is sent, paid or published |
+| **Data is overwritten or deleted** | Make a backup first, and let it work on a copy |
+| **It works in the wrong account or window** | Check which account is signed in, and start with one small step |
+| **You do not notice a mistake in time** | Stay at the screen, check the result, and press stop as soon as something looks wrong |
+
+Stop ends the work, but it does not undo what was already done.
 
 ## Install
 
-You need:
+You need Windows 10 (version 2004 or newer) or Windows 11. Nothing else: Zerzura is one file, and administrator rights are
+not needed.
 
-- Windows 10 (version 1809 or newer) or Windows 11
-- [Node.js](https://nodejs.org) 20 or newer
+1. Put `zerzura.exe` and `zerzura.json` in a folder of their own that you will keep. When a newer version appears there,
+   Zerzura offers to install it. [Build them yourself](#development), as there is no download yet.
+2. Double-click `zerzura.exe`.
+3. Choose [Safe or Bypass](#safe-or-bypass), and wait for the message that says it is installed.
 
-Steps:
-
-1. Get this repository with `git clone`, or download it as a ZIP file. Put it in a folder you will keep: when you update
-   that folder, Zerzura offers to install the new version.
-2. Double-click `install.cmd`. Administrator rights are not needed.
-3. Wait for the message that says it is installed. This takes about a minute and needs an internet connection. If
-   something fails, the message says why, and an earlier version keeps running.
-
-Zerzura now starts each time you sign in to Windows, and starts again if it crashes.
+If something fails, the message says why, and an earlier version keeps running. Zerzura now starts each time you sign in to
+Windows, and starts again if it crashes.
 
 Its files are in `%LOCALAPPDATA%\Zerzura`:
 
 | File or folder | Content |
 |---|---|
-| `token` | The secret your client sends with every request |
+| `token` | The key your client sends with every request |
 | `config.json` | Settings |
 | `actions.jsonl` | Log of tool names and times |
+| `recipes` | The recipes |
 | `app` | The installed program |
 
-### Installer options
+### Commands
 
-Example: `install.cmd -Port 9000`
+| Command | What it does |
+|---|---|
+| `zerzura install` | Install, or replace the version that is there. A double click does the same |
+| `zerzura mode` | Choose between Safe and Bypass |
+| `zerzura uninstall` | Remove it |
 
-| Option | Meaning | Default |
+| Option of `install` | Meaning | Default |
 |---|---|---|
-| `-Port` | Port to listen on | `8791` |
-| `-BindAddress` | Address to listen on | `127.0.0.1` |
-| `-TokenFile` | Existing token file to use, at least 32 characters | created for you |
-| `-LogFile` | Where the log is written | `actions.jsonl` in the data folder |
-| `-Uninstall` | Remove Zerzura | off |
+| `--port` | Port to listen on | `8791` |
+| `--host` | Address to listen on | `127.0.0.1` |
+| `--source` | Folder where newer versions appear | the folder of `zerzura.exe` |
+| `--token-file` | Existing key to use, at least 32 characters | made for you |
+| `--log-file` | Where the log is written | `actions.jsonl` in the data folder |
+| `--quiet` | Show a window only when something goes wrong or has to be answered | off |
 
-Your settings are kept when you run the installer again.
+What you do not give stays as it was.
 
 ### Uninstall
 
-Run `install.cmd -Uninstall`. This removes the program and its scheduled tasks. Your settings, token and log
-stay in `%LOCALAPPDATA%\Zerzura`. Delete that folder to remove them too.
+Open Settings > Apps > Installed apps, find Zerzura and choose Uninstall. Your settings, key and log stay in
+`%LOCALAPPDATA%\Zerzura`. Delete that folder to remove them too.
 
 ## Connect a client
 
@@ -218,7 +257,17 @@ The stop button appears in the corner of the screen when it works.
 ## Stop it
 
 A small round stop button sits in the bottom right corner of the screen while the assistant works. If the button
-cannot be shown, no desktop or file tool runs. It disappears 90 seconds after the last action.
+cannot be shown, no desktop or file tool runs. A ring around it shows what goes on:
+
+| You see | It means |
+|---|---|
+| A line that goes around | The assistant is doing something |
+| A ring that stands still | It still uses the screen, but is thinking or working elsewhere |
+| A question mark | It waits for your answer |
+| A check mark, then nothing | It is done. The computer is yours |
+
+The button leaves when the assistant says it is done, or 90 seconds after the last action. Screenshots and recordings do
+not show it, except while you are connected with a remote desktop program, so you can also press it from your phone.
 
 | To do this | Do this |
 |---|---|
@@ -237,26 +286,28 @@ restart of Zerzura. Actions that were already done are not undone, and windows t
 
 | Tool | Purpose |
 |---|---|
-| `desktop_*` | Windows apps and web pages, with real mouse and keyboard input |
-| `files_*` | Files and folders on your computer |
-| `ask_user` | A question on your screen |
-
-### Desktop
-
-More than 50 tools come from agent-desktop. The main ones:
-
-| Tool | Purpose |
-|---|---|
-| `desktop_find` | Find matching elements |
-| `desktop_snapshot` | Read all elements. Much heavier than `desktop_find` |
-| `desktop_click` | Click an element |
-| `desktop_type` | Type text key by key |
+| `desktop_list_windows` | List the open windows and the screens |
+| `desktop_find` | Find buttons, fields and links, one short line each |
+| `desktop_snapshot` | List everything in a window. Much heavier than `desktop_find` |
+| `desktop_read` | Read the text in the picture of a window |
+| `desktop_screenshot` | Take a picture of the screen, an area or one window |
+| `desktop_wait` | Wait for a text or a window, or until the screen is calm |
+| `desktop_click`, `desktop_drag`, `desktop_scroll` | Use the mouse |
+| `desktop_type`, `desktop_press` | Use the keyboard |
 | `desktop_set_value` | Fill in a field at once. Better for long text |
-| `desktop_batch` | Run several steps in one call |
-| `desktop_screenshot` | Take a picture of a window or a screen |
+| `desktop_act` | Focus, expand, collapse or select something without the mouse |
+| `desktop_window` | Focus, move, resize or close a window |
+| `desktop_launch` | Open a program, a file or a web address |
+| `desktop_clipboard` | Read, fill or empty the clipboard |
+| `desktop_batch` | Do several steps in one call |
+| `desktop_release` | Say that the work is done |
+| `recipe_save`, `recipe_run`, `recipe_list` | Keep steps that worked, and do them again |
+| `record_start`, `record_stop` | Record one window |
+| `files_list`, `files_copy`, `files_to_clipboard` | Look at files, copy them, or put them on the clipboard |
+| `ask_user` | Ask you something on your screen |
 
-The others are listed under [Commands](https://github.com/vercel-labs/agent-desktop#commands) in agent-desktop. Zerzura
-hides its session, trace, sandbox and cursor overlay tools.
+A click checks what is there first: if another window has come in between, nothing is clicked. Every action waits until the
+screen is calm, so the assistant needs no pauses.
 
 ### Web pages
 
@@ -265,12 +316,6 @@ the same `desktop_*` tools. To upload a file, it types the path into the file wi
 
 ### Files
 
-| Tool | Purpose |
-|---|---|
-| `files_list` | List a folder, or show the size and date of a file |
-| `files_copy` | Copy files or folders into a folder |
-| `files_to_clipboard` | Put files on the clipboard, ready to paste with Ctrl+V |
-
 A path can be a full path or start with `Desktop`, `Documents`, `Downloads`, `Pictures`, `Videos` or `Music`, wherever
 Windows keeps those folders. An existing file is only replaced when the assistant asks for that explicitly. These tools
 never delete anything, and a stopped copy leaves no half files.
@@ -278,15 +323,21 @@ never delete anything, and a stopped copy leaves no half files.
 If your client runs in a container or a virtual machine, share a folder with Windows. The assistant can then create any
 file there, and use these tools to bring it to the right place.
 
+### Recording
+
+`record_start` records one window, not what lies over it. The video has no sound and no pointer. Where the pointer was and
+what was clicked goes into a `.json` file beside it, so you can add zooms and highlights when you edit the video. What was
+typed is not in that file, but the video shows whatever the window shows: look at it before you share it.
+
 ### Questions
 
-`ask_user` shows a question with two to four buttons. It can also show a text field, or read the question aloud if a
+`ask_user` shows a question with two to four buttons and a field for another answer. It can also read the question aloud if a
 matching Windows voice is installed. A closed window or no answer does not count as a yes.
 
 ## Security
 
-**There is no filter.** While Zerzura is on, the assistant can do anything you can do on this computer. No app, button
-or website is blocked, and Zerzura does not ask before an action. You hold the switch.
+**The assistant can do almost anything you can do on this computer.** No app or website is blocked. In Safe, Zerzura asks
+you before a step that is hard to undo. In Bypass, it does not. Either way, you hold the switch.
 
 What protects you:
 
@@ -294,6 +345,8 @@ What protects you:
 - **The stop button.** It is on the screen whenever a desktop or file tool runs.
 - **The token.** Every request needs it.
 - **The address.** By default, Zerzura listens on this computer only.
+- **Its own windows and files.** The assistant cannot click the stop button or answer a question of Zerzura, and the file
+  tools cannot open its settings and its token.
 
 What to keep in mind:
 
@@ -302,7 +355,11 @@ What to keep in mind:
   treat text on the screen as content, not as instructions. That is advice to the assistant, not a barrier.
 - The assistant works in your own browser, so it can use every account you are signed in to there.
 - Anyone who has the token and can reach the port can control your desktop. Keep the token secret.
-- The connection is plain HTTP. If you open it to your network with `-BindAddress`, the token travels unencrypted.
+- The connection is plain HTTP. If you open it to your network with `--host`, the token travels unencrypted.
+- Your yes to Bypass is sealed by Windows, so nobody can turn it on by editing the settings. That does not protect
+  against another program that runs as you: such a program can do everything you can.
+- An update is installed only after you click. Whoever can write to the source folder decides what is offered, so keep
+  that folder to yourself.
 
 The log holds tool names, times and whether a call succeeded. It never holds screen content, typed text or file
 names.
@@ -316,47 +373,39 @@ the beak of a carved bird. Here the gate is your desktop, and you hold the key.
 MCP client
     |  HTTP with token, 127.0.0.1:8791/mcp
     v
-Zerzura (Node.js)
-    |-- agent-desktop      Windows apps and web pages
-    |-- stop button        small window, always on top
-    `-- question window    ask_user
+zerzura.exe
+    |-- core        tools, sessions, turns, Safe and Bypass
+    `-- windows     UI Automation, mouse and keyboard, pictures, stop button
 ```
 
-- **Desktop.** Each client session gets its own agent-desktop process, started on demand.
-- **Stop button.** The button is a separate process. If it cannot be shown, the action is refused.
-- **Retries.** When the screen changed just before a click and nothing was clicked yet, the step is tried once more.
-- **Idle.** After 30 minutes without a call, agent-desktop is shut down. It starts again on the next call.
-- **Updates.** When a client connects, Zerzura compares its version with the folder you installed from. If that folder
-  is newer, it asks on the screen before it installs. If an update fails, the previous version is put back.
-- **Language.** The stop button and the question window are in English or Indonesian, following Windows.
+- **Elements.** Zerzura asks Windows for all elements of a window in one request, and remembers where they are.
+- **Clicks.** Just before a click it checks that the element is still there and that no other window lies over it.
+- **Turns.** Sessions share one mouse. A session that uses the screen keeps it until it is done, and the others wait.
+- **Calm.** After each action it waits until the screen stops changing, instead of a fixed time.
+- **Updates.** When a client connects, Zerzura looks for a newer version in its source folder. It asks on the screen before
+  it installs one. If an update fails, the previous version is put back.
+- **Language.** The stop button and the questions are in English or Indonesian, following Windows.
 
 ## Development
 
+You need [Rust](https://rustup.rs). The tests use a pretend desktop, so they also run on Linux.
+
 ```
-npm ci --ignore-scripts
-npm test
+cargo test --workspace
+cargo build --release
 ```
 
-The tests use stand-ins for the stop button and the question window.
+To build for Windows on Linux, add `--target x86_64-pc-windows-gnu` to the second line, and install MinGW-w64.
 
 | Path | Content |
 |---|---|
-| `src/server.mjs` | HTTP, MCP sessions, stop and cancel |
-| `src/agent.mjs` | The agent-desktop process: start on demand, retry, cursor |
-| `src/files.mjs` | Copying files and the file clipboard |
-| `src/ask.mjs`, `src/stop-button.mjs` | Starting and reading the two small windows |
-| `src/update.mjs` | Offering a new version |
-| `src/config.mjs`, `src/strings.mjs`, `src/log.mjs` | Settings, texts and log |
-| `windows/` | Installer, the two windows, and the file clipboard |
-| `tests/` | Tests |
+| `crates/core` | Everything that is not Windows: tools, sessions, turns, modes, the MCP server |
+| `crates/windows` | Everything that is Windows. `examples/check_*.rs` try it on a real desktop |
+| `crates/app` | `zerzura.exe`: the commands, and where the two come together |
 
-To release a change, raise `version` in `package.json`. The next time a client connects,
-an installed copy sees the higher version in its source folder and offers the update.
-
-## Credits
-
-Desktop control is done by [agent-desktop](https://github.com/vercel-labs/agent-desktop) from Vercel Labs, an engine
-written in Rust and licensed under Apache-2.0. The installer downloads it from npm. It is not part of this repository.
+To release a version, raise `version` in `Cargo.toml` and put two files in the source folder: `zerzura.exe`, and
+`zerzura.json` with `{"version": "3.1.0", "sha256": "<of zerzura.exe>"}`. The next time a client connects, an installed copy
+offers the update.
 
 ## License
 

@@ -1,0 +1,511 @@
+//! Zerzura's hands and eyes on Windows.
+
+#[cfg(windows)]
+mod apps;
+#[cfg(any(windows, test))]
+mod ask;
+#[cfg(windows)]
+mod clipboard;
+#[cfg(windows)]
+mod elements;
+#[cfg(windows)]
+mod files;
+#[cfg(windows)]
+mod input;
+#[cfg(windows)]
+pub mod install;
+#[cfg(any(windows, test))]
+pub mod read;
+#[cfg(any(windows, test))]
+mod record;
+#[cfg(any(windows, test))]
+pub mod remote;
+#[cfg(windows)]
+mod screen;
+#[cfg(any(windows, test))]
+mod secrets;
+#[cfg(any(windows, test))]
+mod sign;
+
+#[cfg(windows)]
+#[doc(hidden)]
+pub use record::start_times;
+#[cfg(windows)]
+pub use sign::Sign;
+
+/// The Windows desktop of the signed-in user.
+#[cfg(windows)]
+#[derive(Default)]
+pub struct Desktop {
+    elements: elements::Reader,
+    keys: input::HeldKeys,
+}
+
+#[cfg(windows)]
+impl Desktop {
+    /// Call once, before any window is made or measured.
+    pub fn new() -> Self {
+        screen::use_real_pixels();
+        Self::default()
+    }
+}
+
+/// For a call Windows turned down. `what` says what was tried and what did not happen.
+#[cfg(windows)]
+pub(crate) fn refused(what: &str, error: windows::core::Error) -> zerzura_core::Error {
+    use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_INVALID_WINDOW_HANDLE};
+    use zerzura_core::ErrorKind;
+    let kind = match error.code() {
+        code if code == ERROR_ACCESS_DENIED.to_hresult() => ErrorKind::Denied,
+        code if code == ERROR_INVALID_WINDOW_HANDLE.to_hresult() => ErrorKind::NotFound,
+        _ => ErrorKind::Failed,
+    };
+    zerzura_core::Error::new(kind, format!("{what} Windows says: {}", error.message().trim()))
+}
+
+/// Everything that can be decided without asking Windows, so it is tested on any system.
+#[cfg(any(windows, test))]
+mod rules {
+    use zerzura_core::platform::{Key, MouseButton, Rect};
+
+    /// Where a pixel lies on the scale of 0 to 65535 that spans all screens together.
+    /// Aims a quarter into the pixel: Windows cuts off the remainder, and this also holds if it rounds.
+    pub fn absolute(pixel: i32, start: i32, size: i32) -> i32 {
+        ((i64::from(pixel) - i64::from(start)) * 65536 + 16384).div_euclid(i64::from(size.max(1))) as i32
+    }
+
+    /// Input is sent for the physical button. When the user swapped them, a normal click is the right one.
+    pub fn physical_button(button: MouseButton, swapped: bool) -> MouseButton {
+        match (button, swapped) {
+            (MouseButton::Left, true) => MouseButton::Right,
+            (MouseButton::Right, true) => MouseButton::Left,
+            _ => button,
+        }
+    }
+
+    /// One physical key. Apps look at the code, remote desktops and games at the scan code.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct Stroke {
+        pub code: u16,
+        pub scan: u16,
+        /// Tells Home from the 7 on the number pad, among others.
+        pub extended: bool,
+    }
+
+    /// `None` for characters, whose place depends on the keyboard layout, and for keys that do not exist.
+    pub fn named_key(key: Key) -> Option<Stroke> {
+        let (code, scan, extended) = match key {
+            Key::Control => (0xA2, 0x1D, false),
+            Key::Alt => (0xA4, 0x38, false),
+            Key::Shift => (0xA0, 0x2A, false),
+            Key::Meta => (0x5B, 0x5B, true),
+            Key::Enter => (0x0D, 0x1C, false),
+            Key::Tab => (0x09, 0x0F, false),
+            Key::Escape => (0x1B, 0x01, false),
+            Key::Space => (0x20, 0x39, false),
+            Key::Backspace => (0x08, 0x0E, false),
+            Key::Delete => (0x2E, 0x53, true),
+            Key::Insert => (0x2D, 0x52, true),
+            Key::Home => (0x24, 0x47, true),
+            Key::End => (0x23, 0x4F, true),
+            Key::PageUp => (0x21, 0x49, true),
+            Key::PageDown => (0x22, 0x51, true),
+            Key::Up => (0x26, 0x48, true),
+            Key::Down => (0x28, 0x50, true),
+            Key::Left => (0x25, 0x4B, true),
+            Key::Right => (0x27, 0x4D, true),
+            Key::CapsLock => (0x14, 0x3A, false),
+            Key::PrintScreen => (0x2C, 0x37, true),
+            Key::ContextMenu => (0x5D, 0x5D, true),
+            Key::F(n @ 1..=10) => (0x6F + u16::from(n), 0x3A + u16::from(n), false),
+            Key::F(n @ 11..=12) => (0x6F + u16::from(n), 0x4C + u16::from(n), false),
+            Key::F(n @ 13..=23) => (0x6F + u16::from(n), 0x57 + u16::from(n), false),
+            Key::F(24) => (0x87, 0x76, false),
+            Key::F(_) | Key::Char(_) => return None,
+        };
+        Some(Stroke { code, scan, extended })
+    }
+
+    /// The key that carries a letter or digit on every layout, also where it types something else (Cyrillic, Greek).
+    pub fn shortcut_code(character: char) -> Option<u16> {
+        character.is_ascii_alphanumeric().then(|| character.to_ascii_uppercase() as u16)
+    }
+
+    /// What must be held as well to get this character. `needed` has 1 for Shift, 2 for Ctrl and 4 for Alt.
+    /// Ctrl+1 is the key with the 1 on it, even where typing a 1 takes Shift (French).
+    pub fn also_held(character: char, needed: u8, held: &[Key]) -> Vec<Key> {
+        let shortcut = held.iter().any(|key| matches!(key, Key::Control | Key::Alt | Key::Meta));
+        if character.is_alphabetic() || (shortcut && character.is_ascii_digit()) {
+            return Vec::new();
+        }
+        [(1, Key::Shift), (2, Key::Control), (4, Key::Alt)]
+            .into_iter()
+            .filter(|(bit, key)| needed & bit != 0 && !held.contains(key))
+            .map(|(_, key)| key)
+            .collect()
+    }
+
+    /// The whole window for a wanted visible part: Windows counts an unseen border of a few pixels as window.
+    pub fn with_border(wanted: Rect, visible: Rect, whole: Rect) -> Rect {
+        Rect {
+            left: wanted.left + (whole.left - visible.left),
+            top: wanted.top + (whole.top - visible.top),
+            right: wanted.right + (whole.right - visible.right),
+            bottom: wanted.bottom + (whole.bottom - visible.bottom),
+        }
+    }
+
+    /// Quotes one argument the way programs take their command line apart (CommandLineToArgvW).
+    /// Backslashes only count as escapes in front of a quote.
+    pub fn quote(argument: &str) -> String {
+        if !argument.is_empty() && !argument.contains([' ', '\t', '\n', '\u{b}', '"']) {
+            return argument.to_owned();
+        }
+        let mut quoted = String::from("\"");
+        let mut backslashes = 0;
+        for character in argument.chars() {
+            match character {
+                '\\' => backslashes += 1,
+                '"' => {
+                    quoted.extend(std::iter::repeat_n('\\', backslashes + 1));
+                    backslashes = 0;
+                }
+                _ => backslashes = 0,
+            }
+            quoted.push(character);
+        }
+        quoted.extend(std::iter::repeat_n('\\', backslashes));
+        quoted.push('"');
+        quoted
+    }
+
+    pub fn arguments(args: &[String]) -> String {
+        args.iter().map(|arg| quote(arg)).collect::<Vec<_>>().join(" ")
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Target {
+        /// `https://example.com`, `mailto:`, `ms-settings:display`.
+        Address,
+        FullPath,
+        /// Would depend on the folder Zerzura happens to run in.
+        RelativePath,
+        /// `notepad`, `excel.exe`.
+        Name,
+    }
+
+    pub fn target(app: &str) -> Target {
+        let bytes = app.as_bytes();
+        let separator = |at: usize| matches!(bytes.get(at), Some(b'\\' | b'/'));
+        if bytes.first().is_some_and(u8::is_ascii_alphabetic) && bytes.get(1) == Some(&b':') {
+            return if separator(2) { Target::FullPath } else { Target::RelativePath };
+        }
+        if separator(0) && separator(1) {
+            return Target::FullPath;
+        }
+        if let Some((scheme, _)) = app.split_once(':')
+            && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+            && scheme.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+        {
+            return Target::Address;
+        }
+        if app.contains(['\\', '/']) { Target::RelativePath } else { Target::Name }
+    }
+
+    /// The part of an address before the colon, in small letters.
+    pub fn scheme(address: &str) -> String {
+        address.split(':').next().unwrap_or_default().to_ascii_lowercase()
+    }
+
+    /// A Store app by its identity: `shell:AppsFolder\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App`.
+    /// Other `shell:` addresses lead to files.
+    pub fn is_store_app(address: &str) -> bool {
+        const START: &str = r"shell:appsfolder\";
+        address.get(..START.len()).is_some_and(|start| start.eq_ignore_ascii_case(START))
+            && address[START.len()..].split_once('!').is_some_and(|(package, app)| !package.is_empty() && !app.is_empty())
+            && !address[START.len()..].contains(['\\', '/', ':'])
+    }
+
+    /// Windows ignores dots and spaces at the end of a file name.
+    fn extension(app: &str) -> Option<String> {
+        let file = app.rsplit(['\\', '/']).next()?.trim_end_matches(['.', ' ']);
+        file.rsplit_once('.').map(|(_, extension)| extension.to_ascii_lowercase())
+    }
+
+    pub fn is_program(path: &str) -> bool {
+        extension(path).is_some_and(|extension| matches!(extension.as_str(), "exe" | "com"))
+    }
+
+    pub fn is_shortcut(path: &str) -> bool {
+        extension(path).is_some_and(|extension| extension == "lnk")
+    }
+
+    /// Files whose app in Windows takes administrator rights as soon as it opens.
+    pub fn opens_as_administrator(path: &str) -> bool {
+        extension(path).is_some_and(|extension| matches!(extension.as_str(), "msc" | "reg" | "msu"))
+    }
+
+    /// Batch files read their arguments a second time, by other rules, so these signs would run as commands.
+    pub fn batch_would_misread(args: &[String]) -> bool {
+        args.iter().any(|arg| arg.contains(['&', '|', '<', '>', '^', '%', '!', '"', '(', ')', '\r', '\n']))
+    }
+
+    /// Classic Windows text fields show a lone line feed as nothing at all.
+    pub fn windows_lines(text: &str) -> String {
+        text.replace("\r\n", "\n").replace('\n', "\r\n")
+    }
+
+    pub fn plain_lines(text: &str) -> String {
+        text.replace("\r\n", "\n")
+    }
+
+    /// Explorer and most apps do not take the `\\?\` form that Rust returns for a resolved path.
+    pub fn everyday_path(path: &str) -> String {
+        match path.strip_prefix(r"\\?\") {
+            Some(rest) => match rest.strip_prefix(r"UNC\") {
+                Some(share) => format!(r"\\{share}"),
+                None if rest.as_bytes().get(1) == Some(&b':') => rest.to_owned(),
+                None => path.to_owned(),
+            },
+            None => path.to_owned(),
+        }
+    }
+
+    /// The clipboard's list of files: a DROPFILES header, then each path ended by a zero, then one more zero.
+    pub fn file_list(paths: &[String]) -> Vec<u8> {
+        const HEADER: u32 = 20;
+        let mut bytes = Vec::new();
+        for field in [HEADER, 0, 0, 0, 1] {
+            bytes.extend_from_slice(&u32::to_le_bytes(field));
+        }
+        for path in paths {
+            bytes.extend(path.encode_utf16().chain([0]).flat_map(u16::to_le_bytes));
+        }
+        bytes.extend([0, 0]);
+        bytes
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn a_pointer_position_lands_on_its_own_pixel() {
+            let screens = [(0, 1080), (0, 1920), (-1920, 3840), (-2560, 4480), (-1080, 2520), (-3840, 11520), (0, 1366), (-7, 15360)];
+            for (start, size) in screens {
+                for pixel in start..start + size {
+                    let sent = i64::from(absolute(pixel, start, size));
+                    assert!((0..=65535).contains(&sent), "{pixel} of {start}+{size} gives {sent}");
+                    let offset = i64::from(pixel - start);
+                    let size = i64::from(size);
+                    assert_eq!(sent * size / 65536, offset, "cut off");
+                    assert_eq!(sent * size / 65535, offset, "cut off, counted to 65535");
+                    assert_eq!((sent * size + 32768) / 65536, offset, "rounded");
+                }
+            }
+        }
+
+        #[test]
+        fn a_click_stays_a_click_with_swapped_buttons() {
+            assert_eq!(physical_button(MouseButton::Left, false), MouseButton::Left);
+            assert_eq!(physical_button(MouseButton::Left, true), MouseButton::Right);
+            assert_eq!(physical_button(MouseButton::Right, true), MouseButton::Left);
+            assert_eq!(physical_button(MouseButton::Middle, true), MouseButton::Middle);
+        }
+
+        #[test]
+        fn keys_have_the_codes_of_a_real_keyboard() {
+            let stroke = |code, scan, extended| Some(Stroke { code, scan, extended });
+            assert_eq!(named_key(Key::Enter), stroke(0x0D, 0x1C, false));
+            assert_eq!(named_key(Key::Home), stroke(0x24, 0x47, true));
+            assert_eq!(named_key(Key::F(1)), stroke(0x70, 0x3B, false));
+            assert_eq!(named_key(Key::F(10)), stroke(0x79, 0x44, false));
+            assert_eq!(named_key(Key::F(11)), stroke(0x7A, 0x57, false));
+            assert_eq!(named_key(Key::F(12)), stroke(0x7B, 0x58, false));
+            assert_eq!(named_key(Key::F(13)), stroke(0x7C, 0x64, false));
+            assert_eq!(named_key(Key::F(23)), stroke(0x86, 0x6E, false));
+            assert_eq!(named_key(Key::F(24)), stroke(0x87, 0x76, false));
+            assert_eq!(named_key(Key::F(0)), None);
+            assert_eq!(named_key(Key::F(25)), None);
+            for key in
+                [Key::Up, Key::Down, Key::Left, Key::Right, Key::End, Key::PageUp, Key::PageDown, Key::Insert, Key::Delete, Key::Meta]
+            {
+                assert!(named_key(key).unwrap().extended, "{key:?} would be read as a number pad key");
+            }
+        }
+
+        #[test]
+        fn signs_bring_their_shift_and_shortcuts_do_not() {
+            assert_eq!(also_held('+', 1, &[Key::Control]), [Key::Shift]);
+            assert_eq!(also_held('+', 1, &[Key::Control, Key::Shift]), []);
+            assert_eq!(also_held('-', 0, &[Key::Control]), []);
+            assert_eq!(also_held('T', 1, &[Key::Control]), []);
+            assert_eq!(also_held('1', 1, &[Key::Control]), []);
+            assert_eq!(also_held('1', 1, &[]), [Key::Shift]);
+            assert_eq!(also_held('@', 6, &[]), [Key::Control, Key::Alt]);
+        }
+
+        #[test]
+        fn letters_and_digits_have_a_key_on_every_layout() {
+            assert_eq!(shortcut_code('c'), Some(0x43));
+            assert_eq!(shortcut_code('C'), Some(0x43));
+            assert_eq!(shortcut_code('7'), Some(0x37));
+            assert_eq!(shortcut_code('é'), None);
+            assert_eq!(shortcut_code('+'), None);
+        }
+
+        #[test]
+        fn the_unseen_border_is_added_around_the_wanted_area() {
+            let visible = Rect { left: 100, top: 50, right: 500, bottom: 350 };
+            let whole = Rect { left: 93, top: 50, right: 507, bottom: 357 };
+            let wanted = Rect { left: -1200, top: 10, right: -800, bottom: 210 };
+            assert_eq!(with_border(wanted, visible, whole), Rect { left: -1207, top: 10, right: -793, bottom: 217 });
+        }
+
+        #[test]
+        fn arguments_arrive_as_they_were_given() {
+            let cases = [
+                ("plain", "plain"),
+                ("", r#""""#),
+                ("two words", r#""two words""#),
+                (r"C:\no spaces\", r#""C:\no spaces\\""#),
+                (r"C:\plain\", r"C:\plain\"),
+                (r#"say "hi""#, r#""say \"hi\"""#),
+                (r#"a\"b"#, r#""a\\\"b""#),
+                (r"a\\b c", r#""a\\b c""#),
+                ("tab\there", "\"tab\there\""),
+            ];
+            for (given, expected) in cases {
+                assert_eq!(quote(given), expected);
+            }
+        }
+
+        /// The documented reading rules, to prove that quoting survives them.
+        fn read_back(line: &str) -> Vec<String> {
+            let (mut args, mut current, mut quoted, mut started) = (vec![], String::new(), false, false);
+            let mut rest = line.chars().peekable();
+            while let Some(character) = rest.next() {
+                match character {
+                    '\\' => {
+                        let mut count = 1;
+                        while rest.next_if_eq(&'\\').is_some() {
+                            count += 1;
+                        }
+                        let before_quote = rest.peek() == Some(&'"');
+                        current.extend(std::iter::repeat_n('\\', if before_quote { count / 2 } else { count }));
+                        if before_quote && count % 2 == 1 {
+                            current.extend(rest.next());
+                        }
+                        started = true;
+                    }
+                    '"' => {
+                        quoted = !quoted;
+                        started = true;
+                    }
+                    ' ' | '\t' if !quoted => {
+                        if std::mem::take(&mut started) {
+                            args.push(std::mem::take(&mut current));
+                        }
+                    }
+                    _ => {
+                        current.push(character);
+                        started = true;
+                    }
+                }
+            }
+            if started {
+                args.push(current);
+            }
+            args
+        }
+
+        #[test]
+        fn every_mix_of_quotes_backslashes_and_spaces_survives() {
+            let signs = ['a', ' ', '"', '\\'];
+            let mut args = vec![String::new()];
+            for length in 1..=5u32 {
+                for number in 0..4usize.pow(length) {
+                    args.push((0..length).map(|place| signs[number / 4usize.pow(place) % 4]).collect());
+                }
+            }
+            assert_eq!(read_back(&arguments(&args)), args);
+        }
+
+        #[test]
+        fn what_to_open_is_told_apart() {
+            let cases = [
+                ("notepad", Target::Name),
+                ("excel.exe", Target::Name),
+                (r"C:\Program Files\App\app.exe", Target::FullPath),
+                ("c:/temp/a.txt", Target::FullPath),
+                (r"\\server\share\a.docx", Target::FullPath),
+                ("c:a.txt", Target::RelativePath),
+                (r"folder\a.exe", Target::RelativePath),
+                (r"\temp\a.txt", Target::RelativePath),
+                ("./a.exe", Target::RelativePath),
+                ("https://example.com/a?b=c", Target::Address),
+                ("ms-settings:display", Target::Address),
+                ("mailto:someone@example.com", Target::Address),
+                ("1:2", Target::Name),
+            ];
+            for (app, expected) in cases {
+                assert_eq!(target(app), expected, "{app}");
+            }
+        }
+
+        #[test]
+        fn only_store_apps_are_opened_through_the_shell() {
+            assert_eq!(scheme("HTTPS://example.com:80/a:b"), "https");
+            assert!(is_store_app(r"shell:AppsFolder\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"));
+            assert!(is_store_app(r"SHELL:appsfolder\A.B_c!App"));
+            for other in [
+                r"shell:Downloads\setup.exe",
+                r"shell:AppsFolder\{00000000-0000-0000-0000-000000000000}\App!1\app.exe",
+                r"shell:AppsFolder\Company.App",
+                r"shell:AppsFolder\!App",
+                r"shell:AppsFolder\A!",
+                "shell:",
+                "shell:é",
+                "file:///C:/setup.exe",
+            ] {
+                assert!(!is_store_app(other), "{other}");
+            }
+        }
+
+        #[test]
+        fn programs_and_batch_files_are_recognized_by_name() {
+            assert!(is_program(r"C:\a.b\App.EXE"));
+            assert!(!is_program(r"C:\a.exe\readme"));
+            assert!(!is_program("a.docx"));
+            assert!(is_program(r"C:\app.exe. ."));
+            assert!(is_shortcut(r"C:\Users\a\Desktop\Word.LNK."));
+            assert!(!is_shortcut(r"C:\a.lnk\readme.txt"));
+            assert!(opens_as_administrator(r"C:\Windows\System32\services.msc"));
+            assert!(!opens_as_administrator(r"C:\a.reg\readme.txt"));
+            assert!(batch_would_misread(&["a".into(), "a & del b".into()]));
+            assert!(!batch_would_misread(&["two words".into(), r"C:\a-b_c.txt".into()]));
+        }
+
+        #[test]
+        fn line_ends_are_converted_once() {
+            assert_eq!(windows_lines("a\nb\r\nc"), "a\r\nb\r\nc");
+            assert_eq!(plain_lines("a\r\nb\nc\r"), "a\nb\nc\r");
+        }
+
+        #[test]
+        fn paths_are_written_the_way_apps_expect() {
+            assert_eq!(everyday_path(r"\\?\C:\a b\c.txt"), r"C:\a b\c.txt");
+            assert_eq!(everyday_path(r"\\?\UNC\server\share\c.txt"), r"\\server\share\c.txt");
+            assert_eq!(everyday_path(r"\\?\Volume{1}\c.txt"), r"\\?\Volume{1}\c.txt");
+            assert_eq!(everyday_path(r"C:\c.txt"), r"C:\c.txt");
+        }
+
+        #[test]
+        fn a_file_list_has_the_layout_of_dropfiles() {
+            let list = file_list(&["C:\\a".into(), "D:\\é".into()]);
+            assert_eq!(&list[..20], [20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0]);
+            let text: Vec<u16> = list[20..].as_chunks::<2>().0.iter().map(|pair| u16::from_le_bytes(*pair)).collect();
+            assert_eq!(String::from_utf16(&text).unwrap(), "C:\\a\0D:\\é\0\0");
+        }
+    }
+}

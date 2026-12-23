@@ -1,0 +1,152 @@
+//! What was asked for on the command line.
+
+use std::path::PathBuf;
+
+use zerzura_core::install::Wishes;
+use zerzura_core::{Error, ErrorKind, Result};
+
+pub const HELP: &str = "Usage:
+  zerzura install [options]   Install Zerzura for you, or replace the version that is there
+      --source <folder>       Where newer versions appear
+      --token-file <file>     The key that an assistant needs
+      --log-file <file>       Where to write what was done
+      --host <address>        Where to listen, 127.0.0.1 if not given
+      --port <number>         8791 if not given
+      --quiet                 Show a window only when something goes wrong or has to be answered
+  zerzura uninstall [--quiet] Remove it. The settings and the key stay
+  zerzura mode                Choose between Safe and Bypass
+  zerzura serve --config <file>
+  zerzura --version
+
+Without anything, it installs. What is not given stays as it was.";
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Command {
+    Install {
+        wishes: Wishes,
+        quiet: bool,
+    },
+    Uninstall {
+        quiet: bool,
+    },
+    Mode,
+    /// Serves, and starts again when it dies.
+    Keep {
+        settings: PathBuf,
+    },
+    /// Puts right what an installation left that broke off.
+    Finish,
+    Serve {
+        settings: PathBuf,
+        /// With a pretend desktop, in builds with the feature `fake`.
+        fake: bool,
+    },
+    Version,
+    Help,
+}
+
+fn wrong(message: impl Into<String>) -> Error {
+    Error::new(ErrorKind::Invalid, format!("{} See zerzura --help.", message.into()))
+}
+
+fn absolute(path: &str) -> Result<PathBuf> {
+    std::path::absolute(path).map_err(|e| wrong(format!("{path} is not a path: {e}.")))
+}
+
+pub fn parse(args: &[String]) -> Result<Command> {
+    let Some((name, options)) = args.split_first() else {
+        return Ok(Command::Install { wishes: Wishes::default(), quiet: false });
+    };
+    let (mut wishes, mut quiet, mut fake, mut settings) = (Wishes::default(), false, false, None);
+    let mut options = options.iter();
+    while let Some(option) = options.next() {
+        let mut value = || {
+            let value = options.next().filter(|value| !value.is_empty() && !value.starts_with("--"));
+            value.ok_or_else(|| wrong(format!("{option} needs a value.")))
+        };
+        match (name.as_str(), option.as_str()) {
+            ("install", "--source") => wishes.source = Some(absolute(value()?)?),
+            ("install", "--token-file") => wishes.token_file = Some(absolute(value()?)?),
+            ("install", "--log-file") => wishes.log_file = Some(absolute(value()?)?),
+            ("install", "--host") => wishes.host = Some(value()?.clone()),
+            ("install", "--port") => {
+                let port = value()?;
+                let number = port.parse().ok().filter(|port| *port > 0);
+                wishes.port = Some(number.ok_or_else(|| wrong(format!("{port} is not a port: that is a number from 1 to 65535.")))?);
+            }
+            ("install" | "uninstall", "--quiet") => quiet = true,
+            ("serve" | "keep", "--config") => settings = Some(absolute(value()?)?),
+            ("serve", "--fake") => fake = true,
+            _ => return Err(wrong(format!("There is no {name} {option}."))),
+        }
+    }
+    let settings = || settings.ok_or_else(|| wrong(format!("{name} needs --config <file>.")));
+    Ok(match name.as_str() {
+        "install" => Command::Install { wishes, quiet },
+        "uninstall" => Command::Uninstall { quiet },
+        "mode" => Command::Mode,
+        "finish" => Command::Finish,
+        "keep" => Command::Keep { settings: settings()? },
+        "serve" => Command::Serve { settings: settings()?, fake },
+        "--version" => Command::Version,
+        "--help" | "-h" | "/?" | "help" => Command::Help,
+        _ => return Err(wrong(format!("There is no command {name}."))),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read(line: &str) -> Result<Command> {
+        parse(&line.split_whitespace().map(str::to_owned).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn a_double_click_installs() {
+        assert_eq!(read("").unwrap(), Command::Install { wishes: Wishes::default(), quiet: false });
+    }
+
+    #[test]
+    fn all_options_arrive() {
+        let folder = std::env::current_dir().unwrap();
+        let line = "install --source updates --token-file key --log-file a.jsonl --host 0.0.0.0 --port 9000 --quiet";
+        let wishes = Wishes {
+            source: Some(folder.join("updates")),
+            token_file: Some(folder.join("key")),
+            log_file: Some(folder.join("a.jsonl")),
+            beside: None,
+            host: Some("0.0.0.0".into()),
+            port: Some(9000),
+        };
+        assert_eq!(read(line).unwrap(), Command::Install { wishes, quiet: true });
+        assert_eq!(read("uninstall --quiet").unwrap(), Command::Uninstall { quiet: true });
+        assert_eq!((read("mode").unwrap(), read("finish").unwrap()), (Command::Mode, Command::Finish));
+        assert_eq!(read("serve --fake --config c").unwrap(), Command::Serve { settings: folder.join("c"), fake: true });
+        assert_eq!(read("serve --config c").unwrap(), Command::Serve { settings: folder.join("c"), fake: false });
+        assert_eq!(read("keep --config c").unwrap(), Command::Keep { settings: folder.join("c") });
+        assert_eq!((read("--version").unwrap(), read("--help").unwrap()), (Command::Version, Command::Help));
+    }
+
+    #[test]
+    fn what_makes_no_sense_does_nothing() {
+        for (line, reason) in [
+            ("remove", "no command remove"),
+            ("--quiet", "no command --quiet"),
+            ("install --sorce x", "no install --sorce"),
+            ("install C:\\updates", "no install C:\\updates"),
+            ("install --source", "--source needs a value"),
+            ("install --source --quiet", "--source needs a value"),
+            ("install --port 0", "not a port"),
+            ("install --port 65536", "not a port"),
+            ("uninstall --port 1", "no uninstall --port"),
+            ("mode bypass", "no mode bypass"),
+            ("serve", "needs --config"),
+            ("keep --config c --fake", "no keep --fake"),
+            ("--version x", "no --version x"),
+        ] {
+            let error = read(line).unwrap_err();
+            assert!(error.message.contains(reason) && error.message.ends_with("See zerzura --help."), "{line}: {error}");
+        }
+    }
+}

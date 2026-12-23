@@ -1,0 +1,33 @@
+[package]
+name = "zerzura"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# Adds `serve --fake`: a pretend desktop, to try the protocol on any system.
+fake = ["zerzura-core/fake"]
+
+[dependencies]
+serde_json = "1"
+zerzura-core = { path = "../core" }
+
+[target.'cfg(windows)'.dependencies]
+zerzura-windows = { path = "../windows" }
+
+[target.'cfg(windows)'.dependencies.windows]
+version = "0.101"
+features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console"]
+
+# Puts the icon, the version and the manifest into the program.
+[build-dependencies]
+winresource = { version = "0.1", default-features = false }
+
+# Only for the check in examples/.
+[target.'cfg(windows)'.dev-dependencies.windows]
+version = "0.101"
+features = ["Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"]
+
+[lints]
+workspace = true

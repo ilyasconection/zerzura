@@ -1,0 +1,422 @@
+//! What the user reads on the screen. Answers to the assistant are always in English.
+
+use crate::mode::Effect;
+use crate::secrets::{Kind, Place};
+
+pub struct Strings {
+    pub stop: &'static str,
+    pub done: &'static str,
+    pub ask_title: &'static str,
+    pub send: &'static str,
+    pub yes: &'static str,
+    pub no: &'static str,
+    /// The choice to type another answer.
+    pub other: &'static str,
+    pub allow: &'static str,
+    pub refuse: &'static str,
+    wants_to: &'static str,
+    /// When nobody knows what the step does.
+    click_or_press: &'static str,
+    says: &'static str,
+    unread: &'static str,
+    allow_it: &'static str,
+    at: &'static str,
+    folder: &'static str,
+    left_out: &'static str,
+    /// In the order of [`Effect`].
+    effects: [&'static str; 9],
+    /// `{version}` and `{folder}` are filled in.
+    pub update: &'static str,
+    pub install: &'static str,
+    pub later: &'static str,
+    pub which_mode: &'static str,
+    pub safe: &'static str,
+    pub about_safe: &'static str,
+    pub bypass: &'static str,
+    pub about_bypass: &'static str,
+    pub caution: &'static str,
+    pub sure_about_bypass: &'static str,
+    pub turn_on_bypass: &'static str,
+    pub keep_safe: &'static str,
+    pub installed: &'static str,
+    pub cannot_read: &'static str,
+    pub not_installed: &'static str,
+    pub removed: &'static str,
+    pub not_removed: &'static str,
+    pub now_safe: &'static str,
+    pub now_bypass: &'static str,
+    pub mode_not_changed: &'static str,
+    fill_in_name: &'static str,
+    fill_in_secret: &'static str,
+    of: &'static str,
+    on_site: &'static str,
+    in_app: &'static str,
+    in_browser: &'static str,
+    inside: &'static str,
+    never_used: &'static str,
+    used_elsewhere: &'static str,
+    unknown_page: &'static str,
+    pub use_secrets: &'static str,
+    about_secrets: &'static str,
+    pub stop_secrets: &'static str,
+    about_stop_secrets: &'static str,
+    pub now_secrets: &'static str,
+    pub now_no_secrets: &'static str,
+    pub secrets_not_changed: &'static str,
+    pub saved_but_off: &'static str,
+    pub older: &'static str,
+    /// `{installed}` and `{version}` are filled in.
+    pub about_older: &'static str,
+    pub keep_newer: &'static str,
+    pub install_older: &'static str,
+}
+
+/// What the user is asked to allow.
+#[derive(Default)]
+pub struct Request<'a> {
+    /// What the step does as far as Zerzura can tell, and what the assistant says it does.
+    pub found: Option<Effect>,
+    pub said: Option<Effect>,
+    /// What is on the screen there could not be read.
+    pub unread: bool,
+    /// What is clicked, or the whole command.
+    pub what: &'a str,
+    pub folder: &'a str,
+    pub window: &'a str,
+}
+
+static ENGLISH: Strings = Strings {
+    stop: "Stop",
+    done: "Done",
+    ask_title: "Your assistant is asking",
+    send: "Send",
+    yes: "Yes",
+    no: "No",
+    other: "Other",
+    allow: "Allow",
+    refuse: "Don't allow",
+    wants_to: "Your assistant wants to",
+    click_or_press: "click or press something",
+    says: "Your assistant itself calls it:",
+    unread: "Zerzura could not read what is there, so it cannot tell what this step does.",
+    allow_it: "Allow this?",
+    at: "in",
+    folder: "in the folder",
+    left_out: "characters in the middle are not shown",
+    effects: [
+        "pay or order something",
+        "delete something",
+        "send something to other people",
+        "install or run a program",
+        "change security or an account",
+        "replace files that are already there",
+        "put something where it runs by itself, for example when you sign in or open Excel",
+        "use files on another computer, which then learns who you are",
+        "record this window as a video. Everything that is shown in it will be saved on this computer",
+    ],
+    update: "Zerzura {version} is ready in {folder}. Install it now? It takes a few seconds.",
+    install: "Install",
+    later: "Later",
+    which_mode: "How should Zerzura work?",
+    safe: "Safe (recommended)",
+    about_safe: "It asks you on the screen before it pays, deletes or sends something, installs a program or changes security.",
+    bypass: "Bypass. Caution!",
+    about_bypass: "It does not ask first, so a mistake or a trap on a web page can cost you money or data.",
+    caution: "Caution!",
+    sure_about_bypass: "In Bypass, your assistant pays, deletes and sends without asking you. Turn it on?",
+    turn_on_bypass: "Turn on Bypass",
+    keep_safe: "Keep Safe",
+    installed: "Zerzura is installed and starts by itself from now on. Turn it on or off in the MCP menu of your assistant.",
+    cannot_read: "Windows cannot read text in pictures yet: add a language such as English (United States) in Settings > Time & language > \
+Language & region.",
+    not_installed: "Zerzura could not be installed.",
+    removed: "Zerzura is removed. Its settings and its key are still in",
+    not_removed: "Zerzura could not be removed.",
+    now_safe: "Zerzura works in Safe now. It asks you before a step that is hard to undo.",
+    now_bypass: "Zerzura works in Bypass now. It pays, deletes and sends without asking you.",
+    mode_not_changed: "The mode could not be changed.",
+    fill_in_name: "fill in a user name or email address of yours. Your yes does not count for the password.",
+    fill_in_secret: "fill in a secret of yours, such as a password, without seeing it.",
+    of: "of",
+    on_site: "on the website",
+    in_app: "in the app",
+    in_browser: "in the browser",
+    inside: "inside a page of",
+    never_used: "It was never used before.",
+    used_elsewhere: "Caution! So far it was only used at:",
+    unknown_page: "Caution! This app shows pages, and Zerzura cannot tell whose page this is.",
+    use_secrets: "Use the secrets in this folder?",
+    about_secrets: "Your assistant can then have them filled in without seeing them. At a new website or app, Zerzura asks you first. \
+From now on, your assistant cannot open this folder.\n\nIn Bypass this is not enough to keep the secrets from your assistant: a program \
+it starts can read this folder, and can press the buttons of a question like this one.",
+    stop_secrets: "Stop using the secrets in this folder?",
+    about_stop_secrets: "Your assistant can then open this folder like any other. Zerzura also forgets where you allowed a secret.",
+    now_secrets: "Zerzura uses these secrets now. Your assistant calls each one by the name of its file.",
+    now_no_secrets: "Zerzura uses no secrets anymore.",
+    secrets_not_changed: "The secrets could not be changed.",
+    saved_but_off: "Your choice is saved, but Zerzura does not answer yet. If that stays so, sign out of Windows and in again.",
+    older: "Install an older version?",
+    about_older: "Zerzura {installed} is installed. This one is older: {version}.",
+    keep_newer: "Keep the newer one",
+    install_older: "Install the older one",
+};
+
+static INDONESIAN: Strings = Strings {
+    stop: "Hentikan",
+    done: "Selesai",
+    ask_title: "Asisten bertanya",
+    send: "Kirim",
+    yes: "Ya",
+    no: "Tidak",
+    other: "Lainnya",
+    allow: "Izinkan",
+    refuse: "Jangan",
+    wants_to: "Asisten ingin",
+    click_or_press: "mengeklik atau menekan sesuatu",
+    says: "Asisten sendiri menyebutnya:",
+    unread: "Zerzura tidak bisa membaca isinya, jadi tidak tahu apa akibat langkah ini.",
+    allow_it: "Izinkan?",
+    at: "di",
+    folder: "di folder",
+    left_out: "huruf di tengah tidak ditampilkan",
+    effects: [
+        "membayar atau memesan sesuatu",
+        "menghapus sesuatu",
+        "mengirim sesuatu ke orang lain",
+        "memasang atau menjalankan program",
+        "mengubah keamanan atau akun",
+        "mengganti berkas yang sudah ada",
+        "menaruh sesuatu di tempat yang isinya berjalan sendiri, misalnya saat Anda masuk ke komputer atau membuka Excel",
+        "memakai berkas di komputer lain, dan komputer itu jadi tahu siapa Anda",
+        "merekam jendela ini menjadi video. Semua yang tampil di dalamnya akan tersimpan di komputer ini",
+    ],
+    update: "Zerzura versi {version} sudah siap di {folder}. Pasang sekarang? Perlu beberapa detik.",
+    install: "Pasang",
+    later: "Nanti",
+    which_mode: "Bagaimana Zerzura bekerja?",
+    safe: "Safe (disarankan)",
+    about_safe: "Bertanya di layar dulu sebelum membayar, menghapus, mengirim, memasang program, atau mengubah keamanan.",
+    bypass: "Bypass. Caution!",
+    about_bypass: "Tidak bertanya dulu, jadi kekeliruan atau jebakan di halaman web bisa menghabiskan uang atau menghapus data Anda.",
+    caution: "Caution!",
+    sure_about_bypass: "Di mode Bypass, asisten membayar, menghapus, dan mengirim tanpa bertanya kepada Anda. Nyalakan?",
+    turn_on_bypass: "Nyalakan Bypass",
+    keep_safe: "Tetap Safe",
+    installed: "Zerzura terpasang dan mulai sekarang menyala sendiri. Nyalakan atau matikan di menu MCP asisten Anda.",
+    cannot_read: "Windows belum bisa membaca tulisan di gambar: tambahkan bahasa seperti Inggris (Amerika Serikat) di Setelan > Waktu & bahasa > \
+Bahasa & wilayah.",
+    not_installed: "Zerzura gagal dipasang.",
+    removed: "Zerzura sudah dicopot. Setelan dan kuncinya masih ada di",
+    not_removed: "Zerzura gagal dicopot.",
+    now_safe: "Sekarang Zerzura bekerja di mode Safe. Ia bertanya dulu sebelum langkah yang sulit dibatalkan.",
+    now_bypass: "Sekarang Zerzura bekerja di mode Bypass. Ia membayar, menghapus, dan mengirim tanpa bertanya kepada Anda.",
+    mode_not_changed: "Mode gagal diganti.",
+    fill_in_name: "mengisikan nama pengguna atau alamat email Anda. Izin ini tidak berlaku untuk kata sandinya.",
+    fill_in_secret: "mengisikan rahasia Anda, misalnya kata sandi, tanpa melihat isinya.",
+    of: "dari",
+    on_site: "di situs",
+    in_app: "di aplikasi",
+    in_browser: "di peramban",
+    inside: "di dalam halaman",
+    never_used: "Isian ini belum pernah dipakai.",
+    used_elsewhere: "Caution! Selama ini isian ini hanya dipakai di:",
+    unknown_page: "Caution! Aplikasi ini menampilkan halaman, dan Zerzura tidak bisa memastikan halaman ini milik siapa.",
+    use_secrets: "Pakai rahasia di folder ini?",
+    about_secrets: "Asisten bisa meminta rahasia itu diisikan tanpa melihat isinya. Di situs atau aplikasi baru, Zerzura bertanya dulu \
+kepada Anda. Mulai sekarang asisten tidak bisa membuka folder ini.\n\nDi mode Bypass ini belum cukup untuk menjauhkan rahasia itu dari \
+asisten: program yang dijalankannya bisa membaca folder ini, dan bisa menekan tombol di kotak pertanyaan seperti ini.",
+    stop_secrets: "Berhenti memakai rahasia di folder ini?",
+    about_stop_secrets: "Asisten lalu bisa membuka folder ini seperti folder lain. Zerzura juga melupakan tempat yang pernah Anda izinkan.",
+    now_secrets: "Sekarang Zerzura memakai rahasia ini. Asisten menyebut masing-masing dengan nama berkasnya.",
+    now_no_secrets: "Zerzura tidak lagi memakai rahasia.",
+    secrets_not_changed: "Rahasia gagal diganti.",
+    saved_but_off: "Pilihan Anda tersimpan, tetapi Zerzura belum menjawab. Bila tetap begitu, keluar dari Windows lalu masuk lagi.",
+    older: "Pasang versi yang lebih lama?",
+    about_older: "Zerzura {installed} sudah terpasang. Yang ini lebih lama: {version}.",
+    keep_newer: "Tetap yang lebih baru",
+    install_older: "Pasang yang lebih lama",
+};
+
+impl Strings {
+    /// English unless the language is known.
+    pub fn of(language: &str) -> &'static Self {
+        let start: String = language.chars().take(2).collect::<String>().to_lowercase();
+        if start == "id" { &INDONESIAN } else { &ENGLISH }
+    }
+
+    /// The names come from the screen or from the assistant, so they are shown as quotes. What does not fit is
+    /// left out in the middle and said, because the end of a command matters as much as its start.
+    pub fn may_i(&self, request: &Request) -> String {
+        let name = |effect: Effect| self.effects[effect as usize];
+        let effect = request.found.or(request.said).map_or(self.click_or_press, name);
+        let mut text = format!("{} {effect}.", self.wants_to);
+        if let Some(said) = request.said.filter(|said| request.found.is_some_and(|found| found != *said)) {
+            text += &format!("\n{} {}.", self.says, name(said));
+        }
+        if request.unread {
+            text += &format!("\n{}", self.unread);
+        }
+        text += "\n";
+        let (what, left_out) = middle_out(request.what, LONGEST_WHAT);
+        if !what.is_empty() {
+            text += &format!("\n\"{what}\"");
+        }
+        if left_out > 0 {
+            text += &format!("\n({left_out} {})", self.left_out);
+        }
+        for (place, name) in [(self.folder, request.folder), (self.at, request.window)] {
+            let (name, _) = middle_out(name, LONGEST_PLACE);
+            if !name.is_empty() {
+                text += &format!("\n{place} \"{name}\"");
+            }
+        }
+        format!("{}\n\n{}", text.trim_end(), self.allow_it)
+    }
+
+    /// Asks about filling in one value of a secret. `elsewhere` is where its kind was used so far, when this place is new.
+    pub fn may_fill(&self, secret: &str, field: &str, place: &Place, elsewhere: Option<&[Place]>) -> String {
+        let quote = |name: &str| format!("\"{}\"", middle_out(name, LONGEST_PLACE).0);
+        let fill_in = match Kind::of(field) {
+            Kind::Name => self.fill_in_name,
+            Kind::Secret => self.fill_in_secret,
+        };
+        let mut text = format!("{} {fill_in}\n\n{} {} {}", self.wants_to, quote(field), self.of, quote(secret));
+        text += &self.at_place(place);
+        if let Place::Viewer(_) = place {
+            text += &format!("\n\n{}", self.unknown_page);
+        }
+        match elsewhere {
+            None => {}
+            Some([]) => text += &format!("\n\n{}", self.never_used),
+            Some(places) => {
+                text += &format!("\n\n{}", self.used_elsewhere);
+                places.iter().rev().take(MOST_PLACES).for_each(|place| text += &self.at_place(place));
+            }
+        }
+        format!("{text}\n\n{}", self.allow_it)
+    }
+
+    fn at_place(&self, place: &Place) -> String {
+        match place {
+            Place::App(path) | Place::Viewer(path) => format!("\n{} \"{}\"", self.in_app, middle_out(path, LONGEST_PLACE).0),
+            Place::Site { host, within, browser } => {
+                let around: String = within.iter().map(|page| format!("\n{} \"{}\"", self.inside, end_of(page))).collect();
+                let name = browser.rsplit(['\\', '/']).next().unwrap_or_default();
+                format!("\n{} \"{}\"{around}\n{} \"{name}\"", self.on_site, end_of(host), self.in_browser)
+            }
+        }
+    }
+
+    /// What the owner should know before they start or stop using the secrets in this folder.
+    pub fn about_secrets(&self, folder: &str, start: bool) -> String {
+        format!("\"{}\"\n\n{}", plain(folder), if start { self.about_secrets } else { self.about_stop_secrets })
+    }
+}
+
+const LONGEST_WHAT: usize = 300;
+const LONGEST_PLACE: usize = 80;
+const MOST_PLACES: usize = 3;
+
+/// The end of a host tells whose it is, and what comes before can be made up by anybody. Hosts have no other letters
+/// than those of one byte.
+fn end_of(host: &str) -> String {
+    match host.len().checked_sub(LONGEST_PLACE) {
+        None | Some(0) => host.to_owned(),
+        Some(more) => format!("…{}", host.get(more + 1..).unwrap_or_default()),
+    }
+}
+
+/// One line of at most this many characters, and how many are missing in its middle.
+fn middle_out(text: &str, most: usize) -> (String, usize) {
+    let line: Vec<char> = one_line(text).chars().collect();
+    if line.len() <= most {
+        return (line.into_iter().collect(), 0);
+    }
+    let kept = most - 1;
+    let (start, end) = (kept.div_ceil(2), kept / 2);
+    let shown = line[..start].iter().chain(&['…']).chain(&line[line.len() - end..]).collect();
+    (shown, line.len() - kept)
+}
+
+fn one_line(text: &str) -> String {
+    plain(text).split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Whether nobody can see this letter, not even as a space.
+pub(crate) fn is_unseen(c: char) -> bool {
+    !c.is_whitespace()
+        && (c.is_control()
+            || matches!(c,
+                '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180f}'
+                | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+                | '\u{feff}' | '\u{ffa0}' | '\u{fff0}'..='\u{fffb}' | '\u{e0000}'..='\u{e0fff}'))
+}
+
+/// Without signs that nobody can see. Some of them turn the text around them, so it would read as something
+/// else. Everything the user is asked goes through here. Lines stay lines.
+pub fn plain(text: &str) -> String {
+    let ends_line = |c: char| matches!(c, '\n' | '\r' | '\u{b}' | '\u{c}' | '\u{85}' | '\u{2028}' | '\u{2029}');
+    let lines = text.replace("\r\n", "\n");
+    let lines = lines.split(ends_line).map(|line| {
+        let seen = line.chars().filter(|c| !is_unseen(*c)).map(|c| if c.is_whitespace() { ' ' } else { c });
+        seen.collect::<String>().trim_end().to_owned()
+    });
+    lines.collect::<Vec<_>>().join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_question_names_the_effect_the_button_and_the_window() {
+        let request = Request { found: Some(Effect::Delete), what: "Hapus\npermanen", window: "Berkas", ..Request::default() };
+        let text = Strings::of("id-ID").may_i(&request);
+        assert_eq!(text, "Asisten ingin menghapus sesuatu.\n\n\"Hapus permanen\"\ndi \"Berkas\"\n\nIzinkan?");
+        let request = Request { said: Some(Effect::Pay), ..Request::default() };
+        assert_eq!(Strings::of("").may_i(&request), "Your assistant wants to pay or order something.\n\nAllow this?");
+    }
+
+    #[test]
+    fn what_zerzura_sees_comes_before_what_the_assistant_says() {
+        let both = |found, said| Strings::of("en").may_i(&Request { found: Some(found), said: Some(said), ..Request::default() });
+        assert_eq!(
+            both(Effect::Delete, Effect::Send),
+            "Your assistant wants to delete something.\nYour assistant itself calls it: send something to other people.\n\nAllow this?"
+        );
+        assert_eq!(both(Effect::Pay, Effect::Pay), "Your assistant wants to pay or order something.\n\nAllow this?");
+    }
+
+    #[test]
+    fn what_could_not_be_read_is_said() {
+        let request = Request { unread: true, window: "Letter", ..Request::default() };
+        assert_eq!(
+            Strings::of("en").may_i(&request),
+            "Your assistant wants to click or press something.\nZerzura could not read what is there, so it cannot tell what this step does.\n\n\
+             in \"Letter\"\n\nAllow this?"
+        );
+    }
+
+    #[test]
+    fn long_text_loses_its_middle_and_says_how_much() {
+        let what = format!("cmd /c {}& del /s C:\\important", "echo cleaning up ".repeat(60));
+        let request = Request { found: Some(Effect::Install), what: &what, folder: "C:\\work", ..Request::default() };
+        let text = Strings::of("en").may_i(&request);
+        assert!(text.contains("\n\"cmd /c echo cleaning") && text.contains("& del /s C:\\important\"\n"), "{text}");
+        assert!(text.contains(&format!("\n({} characters in the middle are not shown)", what.chars().count() - 299)), "{text}");
+        assert!(text.contains("\nin the folder \"C:\\work\"") && text.chars().count() < 600, "{text}");
+        assert_eq!(middle_out("abcdefghij", 10), ("abcdefghij".into(), 0));
+        assert_eq!(middle_out("abcdefghijk", 6), ("abc…jk".into(), 6));
+        assert_eq!(middle_out(&"é".repeat(11), 10).1, 2);
+    }
+
+    #[test]
+    fn signs_that_turn_or_hide_text_are_not_shown() {
+        assert_eq!(one_line("a\u{202e}b\u{200b} \t\n c\u{7}"), "ab c");
+        // This would look like a PDF.
+        assert_eq!(plain("invoice\u{202e}fdp.exe"), "invoicefdp.exe");
+        assert_eq!(plain("one\r\ntwo \u{2028}\tthree\u{e0041}\n"), "one\ntwo\n three\n");
+        assert_eq!(plain("\u{200b}\u{3164}\u{2800}"), "");
+        assert_eq!(plain("Résumé 你好 😀 – “ok”"), "Résumé 你好 😀 – “ok”");
+    }
+}
