@@ -396,7 +396,8 @@ mod check {
 
     impl<'a> Zerzura<'a> {
         fn new(settings: &Path, told: &'a Mutex<String>) -> Result<Self> {
-            let config = Config { mode: Mode::Bypass, ..Config::load(settings)? };
+            // Its own keys count as a person, and here only the questions about secrets matter.
+            let config = Config { mode: Mode::Bypass, in_use: Duration::ZERO, ..Config::load(settings)? };
             let user = Arc::new(User::default());
             let desktop = Careful::new();
             let hub = Hub::new(config, desktop.clone(), user.clone(), tools::all());
