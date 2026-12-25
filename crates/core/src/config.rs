@@ -16,6 +16,8 @@ use crate::{Error, ErrorKind, Result, log, secrets};
 const SHORTEST_TOKEN: usize = 32;
 const LONGEST_TIME: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const LONGEST_SILENCE: Duration = Duration::from_secs(30);
+/// Clients give up on a call at some point too.
+const LONGEST_WAIT_FOR_THE_USER: Duration = Duration::from_secs(600);
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -28,6 +30,7 @@ struct File {
     data_dir: PathBuf,
     button_seconds: f64,
     idle_minutes: f64,
+    in_use_seconds: f64,
     show_in_remote: String,
     source: PathBuf,
 }
@@ -43,6 +46,7 @@ impl Default for File {
             data_dir: PathBuf::new(),
             button_seconds: 90.0,
             idle_minutes: 30.0,
+            in_use_seconds: 60.0,
             show_in_remote: String::new(),
             source: PathBuf::new(),
         }
@@ -59,6 +63,11 @@ impl Token {
             return Err(invalid(format!("The access token must be at least {SHORTEST_TOKEN} characters long.")));
         }
         Ok(Self(text.into()))
+    }
+
+    /// For the header of a request, and for nothing else.
+    pub(crate) fn text(&self) -> &str {
+        &self.0
     }
 
     /// Takes the same time however much of it is right.
@@ -97,6 +106,10 @@ pub struct Config {
     pub hold: Duration,
     /// After this long without a call, a session's refs are let go. The session itself stays valid.
     pub idle: Duration,
+    /// The computer counts as used until nobody touched the mouse or the keyboard for this long. Zero: nobody is asked.
+    pub in_use: Duration,
+    /// How long one call waits for the user to be done, all together.
+    pub in_use_wait: Duration,
     /// A connection that takes longer than this to say what it wants is ended.
     pub silence: Duration,
     /// Whether the stop button also shows in what other programs take pictures of: `auto`, `always` or `never`.
@@ -173,6 +186,8 @@ impl Config {
             data_dir,
             hold: time("buttonSeconds", found.button_seconds)?,
             idle: time("idleMinutes", found.idle_minutes * 60.0)?,
+            in_use: time("inUseSeconds", found.in_use_seconds)?,
+            in_use_wait: LONGEST_WAIT_FOR_THE_USER,
             silence: LONGEST_SILENCE,
             show_in_remote: found.show_in_remote,
             mode: Mode::Safe,
@@ -271,6 +286,7 @@ mod tests {
         let config = load("defaults", LONG, "{\"tokenFile\":\"TOKEN\"}").unwrap();
         assert_eq!((config.host.as_str(), config.port), ("127.0.0.1", 8791));
         assert_eq!(config.hold, Duration::from_secs(90));
+        assert_eq!((config.in_use, config.in_use_wait), (Duration::from_secs(60), Duration::from_secs(600)));
     }
 
     #[test]
@@ -279,6 +295,7 @@ mod tests {
         assert!(problem("short", "short", "{\"tokenFile\":\"TOKEN\"}").contains("32 characters"));
         assert!(problem("none", "", "{}").contains("tokenFile"));
         assert!(problem("negative", LONG, "{\"tokenFile\":\"TOKEN\",\"buttonSeconds\":-1}").contains("buttonSeconds"));
+        assert!(problem("in-use", LONG, "{\"tokenFile\":\"TOKEN\",\"inUseSeconds\":-1}").contains("inUseSeconds"));
         assert!(problem("endless", LONG, "{\"tokenFile\":\"TOKEN\",\"idleMinutes\":1e300}").contains("idleMinutes"));
         assert!(problem("broken", "", "{").contains("config.json"));
     }

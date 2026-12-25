@@ -155,15 +155,50 @@ mod check {
 
     /// The keys of a person: they carry no mark of Zerzura.
     fn press_stop() {
+        press(&[VK_CONTROL, VK_MENU, VK_F12]);
+    }
+
+    /// A key that no app uses.
+    fn press_nothing() {
+        press(&[VK_F24]);
+    }
+
+    fn press(keys: &[VIRTUAL_KEY]) {
         let key = |key: VIRTUAL_KEY, up: bool| INPUT {
             r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 {
                 ki: KEYBDINPUT { wVk: key, dwFlags: if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS::default() }, ..Default::default() },
             },
         };
-        let keys = [VK_CONTROL, VK_MENU, VK_F12];
         let events: Vec<_> = keys.iter().map(|k| key(*k, false)).chain(keys.iter().rev().map(|k| key(*k, true))).collect();
         unsafe { SendInput(&events, size_of::<INPUT>() as i32) };
+    }
+
+    /// With the usual settings, and input that carries no mark of Zerzura, as from a person. Nobody answers the card.
+    fn while_in_use(program: &Path, folder: &Path, token: &str) -> Result<String, String> {
+        let port = TcpListener::bind("127.0.0.1:0").and_then(|free| free.local_addr()).map_err(|e| e.to_string())?.port();
+        let file = folder.join("in-use.json");
+        let settings = json!({ "tokenFile": folder.join("token"), "port": port, "language": "id", "mode": "safe", "buttonSeconds": 3 });
+        fs::write(&file, settings.to_string()).map_err(|e| e.to_string())?;
+        let (mut child, _) = start(program, &file)?;
+        let held = Client::open(port, token).and_then(|(client, _)| {
+            press_nothing();
+            thread::scope(|scope| {
+                let waiting = scope.spawn(|| client.call("desktop_start", json!({ "task": "uji coba, tidak perlu dijawab" })));
+                thread::sleep(Duration::from_secs(8));
+                let is_held = !waiting.is_finished();
+                let _ = child.kill();
+                let _ = child.wait();
+                if is_held {
+                    Ok("held for 8 s".to_owned())
+                } else {
+                    Err(format!("it was not held: {:?}", waiting.join().map(|it| it.map(|it| it.text))))
+                }
+            })
+        });
+        let _ = child.kill();
+        let _ = child.wait();
+        held
     }
 
     /// The ref of the first line that holds the text.
@@ -172,7 +207,31 @@ mod check {
         line.split_whitespace().find(|word| word.starts_with("@s")).map(str::to_owned).ok_or_else(|| format!("no ref in {line}"))
     }
 
+    /// What a client gets that starts `connect` and says this.
+    fn through_connect(program: &Path, settings: &Path, messages: &[Value]) -> Result<Vec<Value>, String> {
+        let failed = |e: std::io::Error| e.to_string();
+        let mut command = Command::new(program);
+        command.args(["connect", "--config"]).arg(settings).stdin(Stdio::piped()).stdout(Stdio::piped());
+        let mut child = command.spawn().map_err(failed)?;
+        let (mut input, output) = (child.stdin.take().ok_or("no input")?, child.stdout.take().ok_or("no output")?);
+        let mut lines = BufReader::new(output).lines();
+        let mut answers = Vec::new();
+        for message in messages {
+            input.write_all(format!("{message}\n").as_bytes()).map_err(failed)?;
+            let line = lines.next().ok_or("it ended")?.map_err(failed)?;
+            answers.push(serde_json::from_str(&line).map_err(|e| format!("{e}: {line}"))?);
+        }
+        drop(input);
+        let rest = lines.count();
+        let ended = child.wait().map_err(failed)?;
+        if rest == 0 && ended.success() { Ok(answers) } else { Err(format!("{rest} more lines, {ended}")) }
+    }
+
     pub fn main() {
+        // As the program itself does. Without it the linker leaves half of its table behind, and Windows refuses to start this.
+        if let Err(error) = zerzura_windows::admin::only_libraries_of_windows() {
+            eprintln!("{}", error.message);
+        }
         let Some(file) = std::env::args_os().nth(1).map(PathBuf::from) else {
             eprintln!("Usage: check_all <result file>");
             std::process::exit(2);
@@ -208,7 +267,7 @@ mod check {
         fs::create_dir_all(folder).map_err(failed)?;
         fs::write(folder.join("token"), &token).map_err(failed)?;
         let log = folder.join("actions.jsonl");
-        let settings = json!({ "tokenFile": folder.join("token"), "logFile": log, "port": port, "language": "id", "mode": "bypass", "buttonSeconds": 3 });
+        let settings = json!({ "tokenFile": folder.join("token"), "logFile": log, "port": port, "language": "id", "mode": "bypass", "buttonSeconds": 3, "inUseSeconds": 0 });
         let file = folder.join("config.json");
         fs::write(&file, settings.to_string()).map_err(failed)?;
         // Bypass needs the yes of the owner too, who started this check.
@@ -241,6 +300,27 @@ mod check {
 
         let windows = client.done("desktop_list_windows", json!({}))?;
         report.check("windows", windows.ms < 100, &format!("{} ms", windows.ms));
+
+        let meta = json!({ "io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": {} });
+        let ask = |id: u64, method: &str, mut params: Value| {
+            params["_meta"] = meta.clone();
+            json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })
+        };
+        let list = json!({ "name": "desktop_list_windows" });
+        let begun = Instant::now();
+        let answers = through_connect(&program, &file, &[ask(1, "server/discover", json!({})), ask(2, "tools/call", list)])?;
+        let text = answers[1]["result"]["content"][0]["text"].as_str().unwrap_or_default();
+        report.check(
+            "a program as the connection",
+            answers[0]["result"]["supportedVersions"][0] == "2026-07-28" && answers[1]["result"]["isError"] == false && !text.is_empty(),
+            &format!("{} ms, {text}", begun.elapsed().as_millis()),
+        );
+        let nobody =
+            through_connect(&program, &folder.join("nobody.json"), &[ask(1, "tools/call", json!({ "name": "desktop_list_windows" }))])?;
+        let text = nobody[0]["result"]["content"][0]["text"].as_str().unwrap_or_default();
+        report.check("without Zerzura it says what to do", text.contains("not installed"), text);
+
+        report.check("somebody at the computer is asked first", true, &while_in_use(&program, folder, &token)?);
 
         let launched = client.done("desktop_launch", json!({ "app": "calc" }))?;
         let window: u64 = launched

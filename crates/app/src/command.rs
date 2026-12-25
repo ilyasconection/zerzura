@@ -6,6 +6,8 @@ use zerzura_core::install::Wishes;
 use zerzura_core::mode::Mode;
 use zerzura_core::{Error, ErrorKind, Result, admin};
 
+pub const CONNECT: &str = "connect";
+
 pub const HELP: &str = "Usage:
   zerzura install [options]   Install Zerzura for you, or replace the version that is there
       --source <folder>       Where newer versions appear
@@ -22,6 +24,8 @@ pub const HELP: &str = "Usage:
   zerzura admin off           Take them away again
   zerzura secrets <folder>    Keep the passwords in this folder, for your assistant to use without seeing them
   zerzura secrets --off       Delete them from Zerzura
+  zerzura connect             For an assistant that starts a program instead of opening an address (stdio)
+      --config <file>         The settings of another Zerzura than the installed one
   zerzura serve --config <file>
   zerzura --version
 
@@ -65,6 +69,10 @@ pub enum Command {
         settings: PathBuf,
         /// With a pretend desktop, in builds with the feature `fake`.
         fake: bool,
+    },
+    /// Passes on what comes in at stdin to the server with these settings, or to the installed one.
+    Connect {
+        settings: Option<PathBuf>,
     },
     Version,
     Help,
@@ -128,10 +136,13 @@ pub fn parse(args: &[String]) -> Result<Command> {
                 wishes.port = Some(number.ok_or_else(|| wrong(format!("{port} is not a port: that is a number from 1 to 65535.")))?);
             }
             ("install" | "uninstall", "--quiet") => quiet = true,
-            ("serve" | "keep", "--config") => settings = Some(absolute(value()?)?),
+            ("serve" | "keep" | "connect", "--config") => settings = Some(absolute(value()?)?),
             ("serve", "--fake") => fake = true,
             _ => return Err(wrong(format!("There is no {name} {option}."))),
         }
+    }
+    if name == CONNECT {
+        return Ok(Command::Connect { settings });
     }
     let settings = || settings.ok_or_else(|| wrong(format!("{name} needs --config <file>.")));
     Ok(match name.as_str() {
@@ -182,6 +193,8 @@ mod tests {
         assert_eq!(read("serve --fake --config c").unwrap(), Command::Serve { settings: folder.join("c"), fake: true });
         assert_eq!(read("serve --config c").unwrap(), Command::Serve { settings: folder.join("c"), fake: false });
         assert_eq!(read("keep --config c").unwrap(), Command::Keep { settings: folder.join("c") });
+        assert_eq!(read("connect").unwrap(), Command::Connect { settings: None });
+        assert_eq!(read("connect --config c").unwrap(), Command::Connect { settings: Some(folder.join("c")) });
         assert_eq!(read("secrets keys").unwrap(), Command::Secrets { folder: Some(folder.join("keys")) });
         assert_eq!(read("secrets --off").unwrap(), Command::Secrets { folder: None });
         assert_eq!((read("admin on").unwrap(), read("admin off").unwrap()), (Command::Admin { on: true }, Command::Admin { on: false }));
@@ -220,6 +233,8 @@ mod tests {
             ("secrets --off a", "needs one folder"),
             ("serve", "needs --config"),
             ("keep --config c --fake", "no keep --fake"),
+            ("connect --config", "--config needs a value"),
+            ("connect --port 1", "no connect --port"),
             ("--version x", "no --version x"),
         ] {
             let error = read(line).unwrap_err();

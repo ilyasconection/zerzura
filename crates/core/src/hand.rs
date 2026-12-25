@@ -193,31 +193,68 @@ pub struct Hand<'a> {
 impl Hand<'_> {
     /// Clicks an element of this window. Nothing is clicked when it moved away or is covered.
     pub fn click(&self, window: WindowId, element: &Element, button: MouseButton, count: u32) -> Result<()> {
+        self.click_holding(window, element, button, count, &[])
+    }
+
+    /// The same with these keys held down, such as ctrl to select one more.
+    pub fn click_holding(&self, window: WindowId, element: &Element, button: MouseButton, count: u32, keys: &[Key]) -> Result<()> {
         self.cancel.check()?;
         check_count(count)?;
+        let at = self.go_to(window, element)?;
+        self.push(at, button, count, keys)
+    }
+
+    /// Clicks a position. With a window given, nothing is clicked unless that window is what is there.
+    pub fn click_at(&self, window: Option<WindowId>, at: Point, button: MouseButton, count: u32) -> Result<()> {
+        self.click_at_holding(window, at, button, count, &[])
+    }
+
+    pub fn click_at_holding(&self, window: Option<WindowId>, at: Point, button: MouseButton, count: u32, keys: &[Key]) -> Result<()> {
+        self.cancel.check()?;
+        check_count(count)?;
+        self.go_to_place(window, at)?;
+        self.push(at, button, count, keys)
+    }
+
+    /// Leaves the pointer where a click on the element would go.
+    pub fn hover(&self, window: WindowId, element: &Element) -> Result<()> {
+        self.cancel.check()?;
+        self.go_to(window, element).map(drop)
+    }
+
+    pub fn hover_at(&self, window: Option<WindowId>, at: Point) -> Result<()> {
+        self.cancel.check()?;
+        self.go_to_place(window, at)
+    }
+
+    /// Presses an element without the mouse, but not in a window where a click is refused. Tells whether the app is done with it.
+    pub fn press_element(&self, window: WindowId, element: ElementId) -> Result<bool> {
+        self.allow(window)?;
+        self.cancel.check()?;
+        self.platform.press(element)
+    }
+
+    /// Moves to where a click reaches the element.
+    fn go_to(&self, window: WindowId, element: &Element) -> Result<Point> {
         self.allow(window)?;
         // The second try is for a target that moved while the pointer was on its way.
         for _ in 0..2 {
             let at = self.aim(window, element)?;
             // Checked again after the way there, which took time and can open a menu or a hint.
             if !self.travel(at, self.pace.glide, 1)? || self.reaches(element.id, at)? {
-                return self.push(at, button, count);
+                return Ok(at);
             }
         }
         Err(self.covered(&label(element), element.bounds.center(), Some(window)))
     }
 
-    /// Clicks a position. With a window given, nothing is clicked unless that window is what is there.
-    pub fn click_at(&self, window: Option<WindowId>, at: Point, button: MouseButton, count: u32) -> Result<()> {
-        self.cancel.check()?;
-        check_count(count)?;
+    fn go_to_place(&self, window: Option<WindowId>, at: Point) -> Result<()> {
         self.on_screen(at)?;
         if let Some(window) = window {
             self.allow(window)?;
             self.bring_up(window)?;
         }
-        self.go(at, window)?;
-        self.push(at, button, count)
+        self.go(at, window)
     }
 
     pub fn drag(&self, from: Point, to: Point, button: MouseButton) -> Result<()> {
@@ -308,6 +345,10 @@ impl Hand<'_> {
                 return Err(Error::new(ErrorKind::Denied, so_far("A window of Zerzura came to the front.")));
             }
             if front.is_some() && now.is_some() && now != front {
+                if !self.is_same_app(front, now) {
+                    // The click that did this can come too soon after a key from here to be told from it.
+                    self.platform.notice_person();
+                }
                 let message = so_far("Another window came to the front.");
                 return Err(Error::new(ErrorKind::Failed, format!("{message} Take a screenshot before typing the rest.")));
             }
@@ -504,7 +545,7 @@ impl Hand<'_> {
         for step in 1.. {
             let here = self.platform.pointer()?;
             if !placed.iter().rev().take(4).any(|p| near(*p, here)) {
-                return Err(taken());
+                return Err(self.taken());
             }
             let elapsed = if time.is_zero() { 1.0 } else { started.elapsed().as_secs_f64() / time.as_secs_f64() };
             let part = elapsed.min(f64::from(step) / f64::from(least_steps)).min(1.0);
@@ -544,11 +585,35 @@ impl Hand<'_> {
     }
 
     fn stays(&self, at: Point) -> Result<()> {
-        if near(self.platform.pointer()?, at) { Ok(()) } else { Err(taken()) }
+        if near(self.platform.pointer()?, at) { Ok(()) } else { Err(self.taken()) }
     }
 
-    fn push(&self, at: Point, button: MouseButton, count: u32) -> Result<()> {
+    fn is_same_app(&self, one: Option<WindowId>, other: Option<WindowId>) -> bool {
+        let Ok(windows) = self.platform.windows() else { return false };
+        let pid = |id| windows.iter().find(|window| Some(window.id) == id).map(|window| window.pid);
+        pid(one).is_some_and(|one| pid(other) == Some(one))
+    }
+
+    fn taken(&self) -> Error {
+        self.platform.notice_person();
+        let message = "The user moved the mouse and is using it, so this step was not finished. Nothing was clicked or dropped. The next step \
+                       looks first whether the user is still using the computer. Take a screenshot before you go on.";
+        Error::new(ErrorKind::Failed, message)
+    }
+
+    /// The keys are down from before the first click until after the last one.
+    fn push(&self, at: Point, button: MouseButton, count: u32, keys: &[Key]) -> Result<()> {
         let there = self.open_window(at)?;
+        if !keys.is_empty() {
+            self.writable()?;
+        }
+        let mut modifiers = Held::new(self.platform);
+        for key in keys {
+            self.stays(at)?;
+            self.cancel.check()?;
+            modifiers.press(Pressed::Key(*key))?;
+            self.cancel.sleep(HOLD)?;
+        }
         for clicked in 0..count {
             if clicked > 0 {
                 self.cancel.sleep(BETWEEN_CLICKS)?;
@@ -565,7 +630,13 @@ impl Hand<'_> {
             held.release()?;
             pause?;
         }
-        Ok(())
+        if keys.is_empty() {
+            return Ok(());
+        }
+        // An app that looks at the keys only when the click arrives must still find them down.
+        let pause = self.cancel.sleep(HOLD);
+        modifiers.release()?;
+        pause
     }
 }
 
@@ -587,11 +658,6 @@ fn near(a: Point, b: Point) -> bool {
 fn own() -> Error {
     let message = "That is a window of Zerzura itself, which is for the user only. Nothing was done there. Work in another window.";
     Error::new(ErrorKind::Denied, message)
-}
-
-fn taken() -> Error {
-    let message = "The user moved the mouse meanwhile, so this step was not finished. Take a screenshot, then try again.";
-    Error::new(ErrorKind::Failed, message)
 }
 
 #[cfg(test)]

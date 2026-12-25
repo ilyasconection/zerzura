@@ -483,6 +483,8 @@ impl Shelf {
     /// For doing its steps. See [`Shelf::sealed_in`].
     pub fn load_to_run(&self, name: &str) -> Result<Recipe> {
         let name = check_name(name)?;
+        // One that is being saved lies there before its seal does.
+        let _writing = lock(&WRITING);
         // Read only once: another program could change it between two looks.
         let text = self.read(&name)?;
         let is_sealed = |sealed: &PathBuf| seal_of(&name, &text).is_ok_and(|seal| seals(sealed).get(&name) == Some(&seal));

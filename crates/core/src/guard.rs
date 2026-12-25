@@ -8,6 +8,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -27,6 +28,9 @@ const SHORTEST: usize = 6;
 /// must be more than digits: one text can hold every number of that length, and what is hidden in it is the answer.
 const LONG: usize = 8;
 pub const TOO_SHORT: &str = "it has fewer than 6 characters, or only digits and fewer than 8";
+/// How much is left out at the end of a text that was cut: it may end in the middle of a secret, which is not recognised then.
+/// No secret is that long, however it is written.
+const TAIL: usize = 10_000;
 /// Pixels around a covered field.
 const EDGE: i32 = 2;
 
@@ -283,6 +287,8 @@ pub enum Deed<'a> {
     Click(MouseButton),
     /// Whatever else an element does that a left click could do.
     Act,
+    /// The pointer only rests there.
+    Hover,
 }
 
 /// Where a deed goes.
@@ -344,7 +350,7 @@ impl Deed<'_> {
     /// Whether all it can do is work with the page it goes to. This says what is allowed, because nobody knows all that is not.
     fn stays_in_the_page(self) -> bool {
         match self {
-            Self::Type(_) | Self::Click(MouseButton::Left) | Self::Act => true,
+            Self::Type(_) | Self::Click(MouseButton::Left) | Self::Act | Self::Hover => true,
             Self::Click(_) | Self::Drag => false,
             Self::Press([Key::Control, Key::Char('a' | 'A')]) => true,
             Self::Press([held @ .., last]) => {
@@ -359,7 +365,7 @@ impl Deed<'_> {
     /// The tools for makers of web pages and scripts read a field however it is hidden.
     fn looks_into_the_page(self) -> bool {
         match self {
-            Self::Drag | Self::Click(_) | Self::Act => false,
+            Self::Drag | Self::Click(_) | Self::Act | Self::Hover => false,
             Self::Type(text) => is_script(text),
             Self::Press(keys) => {
                 opens_page_tools(keys) || matches!(keys.last(), Some(Key::Char('u' | 'U'))) && keys.contains(&Key::Control)
@@ -381,6 +387,8 @@ pub struct Guard {
     /// Where scripts may have been left that wait for a secret.
     scripts: Mutex<Vec<Scripts>>,
     menu: Mutex<Option<Menu>>,
+    /// When somebody took the mouse out of our hand.
+    taken: Mutex<Option<Instant>>,
     /// What must still be known after a restart.
     file: Option<PathBuf>,
 }
@@ -466,6 +474,7 @@ impl Guard {
             has_filled: AtomicBool::new(false),
             scripts: Mutex::default(),
             menu: Mutex::default(),
+            taken: Mutex::default(),
             file: None,
         }
     }
@@ -529,6 +538,7 @@ impl Guard {
                 let has_menu = has_menu && matches!(goal, Goal::Focus);
                 may_choose_page_tools(&[Key::Char('a')], path, has_menu) || holds(path, text)
             }
+            Deed::Hover => false,
             // Before a click, something else may still have the focus.
             Deed::Click(_) | Deed::Act | Deed::Drag => leads_to_page_tools(path) || is_in_front && holds(&self.way_to(Goal::Focus)?, ""),
         })
@@ -569,8 +579,10 @@ impl Guard {
             // Another one takes the place of the one before, but not when it is opened from there.
             Deed::Click(MouseButton::Right) if path.is_empty() || path.iter().any(is_menu) => depth + 1,
             Deed::Click(MouseButton::Right) => 1,
+            // An entry of a menu can have a menu of its own.
+            Deed::Press([Key::ContextMenu] | [Key::Shift, Key::F(10)]) => depth + 1,
             Deed::Press(keys) if opens_menu(keys) => depth.max(1),
-            Deed::Click(_) | Deed::Act | Deed::Press([Key::Enter | Key::Space]) if is_entry => depth + 1,
+            Deed::Click(_) | Deed::Act | Deed::Hover | Deed::Press([Key::Enter | Key::Space]) if is_entry => depth + 1,
             Deed::Click(_) | Deed::Act | Deed::Press([Key::Enter | Key::Space | Key::Down | Key::Up]) if opens && !is_entry => depth.max(1),
             _ => depth,
         };
@@ -784,7 +796,7 @@ with record_stop first. If it is not yours, tell the user.";
         if filled.is_empty() || on_page && deed.closes() {
             return Ok(());
         }
-        let is_click = matches!(deed, Deed::Click(MouseButton::Left) | Deed::Act);
+        let is_click = matches!(deed, Deed::Click(MouseButton::Left) | Deed::Act | Deed::Hover);
         if !is_click && (filled.iter().any(|field| !field.hides) || self.is_shown(window)?) {
             return refused(
                 "A secret that was filled in is shown as plain text in this app. Hide it again first, most often with the button that showed \
@@ -941,6 +953,21 @@ Try again.";
             return Ok(elements);
         }
         Ok(elements.into_iter().map(|element| self.hide_in(element, &covers)).collect())
+    }
+
+    fn window_of(&self, root: Root) -> Option<WindowId> {
+        match root {
+            Root::Window(window) => Some(window),
+            Root::Element(element) => self.origin(element),
+        }
+    }
+
+    /// Whether a filled field is in the app of this window now, or could be.
+    fn may_be_filled(&self, window: Option<WindowId>) -> bool {
+        if lock(&self.covers).is_empty() {
+            return false;
+        }
+        self.filled(window).map_or(true, |filled| !filled.is_empty())
     }
 
     /// The window an element was read in. An element from before the first secret has none.
@@ -1140,14 +1167,18 @@ impl Input for Guard {
     fn character(&self, character: char) -> Result<()> {
         self.system.character(character)
     }
+    fn person_seen(&self) -> Result<Option<Duration>> {
+        let taken = lock(&self.taken).map(|taken| taken.elapsed());
+        Ok(self.system.person_seen()?.into_iter().chain(taken).min())
+    }
+    fn notice_person(&self) {
+        *lock(&self.taken) = Some(Instant::now());
+    }
 }
 
 impl Elements for Guard {
     fn read(&self, root: Root, scope: Scope) -> Result<Vec<Element>> {
-        let window = match root {
-            Root::Window(window) => Some(window),
-            Root::Element(element) => self.origin(element),
-        };
+        let window = self.window_of(root);
         let elements = self.hide_in_all(window, || self.system.read(root, scope))?;
         if let Some(window) = window.filter(|_| !lock(&self.covers).is_empty()) {
             lock(&self.origins).extend(elements.iter().map(|element| (element.id, window)));
@@ -1162,6 +1193,26 @@ impl Elements for Guard {
     }
     fn act(&self, element: ElementId, action: &ElementAction) -> Result<()> {
         self.system.act(element, action)
+    }
+    fn press(&self, element: ElementId) -> Result<bool> {
+        self.system.press(element)
+    }
+    /// The text of a page tells what is in its fields too, and what became of a secret there may not be recognised. So with a
+    /// filled field there is no text as one piece: whoever reads the elements instead gets them without what is in it.
+    fn text(&self, root: Root, most: usize) -> Result<Option<Writing>> {
+        let window = self.window_of(root);
+        if self.may_be_filled(window) {
+            return Ok(None);
+        }
+        let Some(Writing { text, is_cut }) = self.system.text(root, most + TAIL)? else { return Ok(None) };
+        // It may have been filled in while the text was read.
+        if self.may_be_filled(window) {
+            return Ok(None);
+        }
+        let text = self.hide(text);
+        let count = text.chars().count();
+        let sure = if is_cut { count.saturating_sub(TAIL) } else { count };
+        Ok(Some(Writing { text: text.chars().take(sure.min(most)).collect(), is_cut: is_cut || count > most }))
     }
     fn focused(&self) -> Result<Option<Element>> {
         let window = self.system.foreground().ok().flatten();
@@ -1392,6 +1443,28 @@ mod tests {
     }
 
     #[test]
+    fn a_text_is_never_cut_in_the_middle_of_what_is_hidden() {
+        let (guard, fake) = with(Fake::default(), &["Tr0ub4dor&3"]);
+        fake.change(|d| {
+            d.windows = vec![window(1, "browser.exe", "Browser", rect(0, 0, 400, 300))];
+            d.elements = vec![(WindowId(1), element(7, Role::Document, "Page", rect(0, 0, 400, 300)))];
+        });
+        let read = |text: &str, most: usize| {
+            fake.change(|d| d.texts = vec![(ElementId(7), text.into())]);
+            guard.text(Root::Element(ElementId(7)), most).unwrap().unwrap()
+        };
+        assert_eq!(read("is Tr0ub4dor&3 ok", 99), Writing { text: "is [secret] ok".into(), is_cut: false });
+        // What is asked for ends inside it, and so does what the app gives.
+        assert_eq!(read("is Tr0ub4dor&3 ok", 7), Writing { text: "is [sec".into(), is_cut: true });
+        for most in [30, 5_000] {
+            for before in most + TAIL - 12..most + TAIL + 2 {
+                let Writing { text, is_cut } = read(&("a ".repeat(before / 2) + "Tr0ub4dor&3 ok"), most);
+                assert!(is_cut && text.len() >= most - 12 && !text.contains('T'), "{before}: {}", &text[text.len() - 20..]);
+            }
+        }
+    }
+
+    #[test]
     fn letters_that_look_alike_in_a_picture_count_as_the_same() {
         assert_eq!(guard(&["Il1O0secret"]).hide("11ioosecret".into()), "[secret]");
     }
@@ -1429,7 +1502,7 @@ mod tests {
         for piece in ["%FF", "%C3%A9", "%25FF", "%F0%9F%94", "\\u0026", "\\", "&", "&#", "&amp;", "+", "Lorem ipsum "] {
             let time = |length: usize| {
                 let text = piece.repeat(length / piece.len());
-                let started = std::time::Instant::now();
+                let started = Instant::now();
                 guard.hide(text);
                 started.elapsed()
             };
@@ -1466,7 +1539,7 @@ mod tests {
     struct Nobody;
 
     impl Audience for Nobody {
-        fn happened(&self, _at: std::time::Instant, _what: Happening) {}
+        fn happened(&self, _at: Instant, _what: Happening) {}
         fn go_on(&self) -> bool {
             true
         }
@@ -1936,6 +2009,8 @@ mod tests {
         assert!(is_hidden(&guard.focused().unwrap().unwrap()));
         assert!(is_hidden(&guard.field(WindowId(1), ElementId(7)).unwrap().element));
         assert_eq!(guard.windows().unwrap()[0].title, "[secret] - Browser");
+        fake.change(|d| d.texts = vec![(ElementId(7), format!("so {VALUE} here"))]);
+        assert_eq!(guard.text(Root::Window(WindowId(1)), 99), Ok(None), "the field is there, so the elements must be read");
         assert_eq!(guard.clipboard_text().unwrap().unwrap(), "a [secret]");
         let picture = guard.capture(SCREEN).unwrap();
         assert_eq!(guard.read_picture(&picture).unwrap()[0][0].text, "[secret]");

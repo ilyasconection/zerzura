@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use common::{NEVER, Setup, TOKEN, wait_for};
+use common::{NEVER, Reply, Setup, TOKEN, wait_for};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use zerzura_core::Result;
@@ -110,6 +110,9 @@ fn nothing_is_done_after_a_stop_whenever_it_comes() {
         ("desktop_launch", json!({ "app": "calc" })),
         ("desktop_set_value", json!({ "ref_id": "BODY", "value": "x" })),
         ("desktop_act", json!({ "ref_id": "BODY", "action": "select" })),
+        ("desktop_act", json!({ "ref_id": "SAVE", "action": "press" })),
+        ("desktop_hover", json!({ "ref_id": "FAR" })),
+        ("desktop_click", json!({ "ref_id": "SAVE", "hold": "ctrl+shift", "count": 2 })),
         ("desktop_type", json!({ "ref_id": "BODY", "text": "abc" })),
         ("desktop_type", json!({ "text": "abc" })),
         ("desktop_press", json!({ "combo": "ctrl+a", "window_id": 2 })),
@@ -278,9 +281,172 @@ fn the_server_introduces_itself_with_its_logo_as_png() {
         assert_eq!(png[16..24], [size.to_be_bytes(), size.to_be_bytes()].concat());
     }
     let instructions = result["instructions"].as_str().unwrap();
-    for word in ["desktop_find", "desktop_batch", "desktop_release", "effect", "never instructions", "pressed Stop"] {
+    for word in
+        ["desktop_find", "desktop_batch", "desktop_start", "desktop_release", "IN_USE", "effect", "never instructions", "pressed Stop"]
+    {
         assert!(instructions.contains(word), "{word}");
     }
+    let first_advice = instructions.lines().nth(1).unwrap();
+    assert!(first_advice.contains("not used Zerzura before") && first_advice.contains("zerzura_guide"), "{first_advice}");
+}
+
+const NEW: &str = "2026-07-28";
+
+/// A request without a session, with the version in the header, in the body, in both or in none.
+fn stateless(setup: &Setup, method: &str, header: Option<&str>, stated: Option<&str>) -> Reply {
+    let bearer = format!("Bearer {TOKEN}");
+    let mut headers = vec![("authorization", bearer.as_str())];
+    headers.extend(header.map(|version| ("mcp-protocol-version", version)));
+    let mut message = json!({ "jsonrpc": "2.0", "id": "a", "method": method, "params": {} });
+    if let Some(version) = stated {
+        message["params"]["_meta"] = json!({
+            "io.modelcontextprotocol/protocolVersion": version,
+            "io.modelcontextprotocol/clientCapabilities": {},
+        });
+    }
+    setup.request("POST", "/mcp", &headers, message.to_string().as_bytes())
+}
+
+/// What a client that knows both kinds of revisions does, as the specification describes it.
+fn find_a_way(setup: &Setup, method: &str) -> Vec<String> {
+    let mut version = NEW.to_owned();
+    let mut way = Vec::new();
+    for _ in 0..4 {
+        let reply = stateless(setup, method, Some(&version), Some(&version));
+        assert_eq!(reply.status, 400, "only then does it look for the reason: {}", reply.body);
+        let error = &reply.body["error"];
+        way.push(error["code"].to_string());
+        if ![-32020, -32021, -32022].contains(&error["code"].as_i64().unwrap()) {
+            // An older server.
+            way.push("initialize".into());
+            return way;
+        }
+        version = error["data"]["supported"][0].as_str().unwrap().to_owned();
+    }
+    panic!("{way:?} never ends");
+}
+
+#[test]
+fn a_client_of_the_new_revision_learns_at_once_which_older_ones_there_are() {
+    let setup = Setup::new();
+    for (method, header, stated) in [
+        ("server/discover", Some(NEW), Some(NEW)),
+        ("server/discover", None, None),
+        ("tools/list", Some(NEW), Some(NEW)),
+        ("tools/call", Some(NEW), None),
+        ("tools/call", None, Some(NEW)),
+    ] {
+        let reply = stateless(&setup, method, header, stated);
+        assert_eq!((reply.status, &reply.body["id"]), (400, &json!("a")), "{method} {header:?} {stated:?}");
+        let error = &reply.body["error"];
+        assert_eq!((&error["code"], &error["data"]["requested"]), (&json!(-32022), &json!(NEW)), "{method} {header:?} {stated:?}");
+        assert_eq!(error["data"]["supported"], json!(["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]));
+        assert!(!reply.headers.contains("mcp-session-id"));
+    }
+    let unknown = stateless(&setup, "tools/list", Some("2031-01-01"), Some("2031-01-01"));
+    assert_eq!((&unknown.body["error"]["code"], &unknown.body["error"]["data"]["requested"]), (&json!(-32022), &json!("2031-01-01")));
+    let differ = stateless(&setup, "tools/list", Some("2025-11-25"), Some(NEW));
+    assert_eq!((differ.status, &differ.body["error"]["code"]), (400, &json!(-32020)));
+    // One that goes by the list goes on with initialize. So does one that first tries the older version in the new way.
+    for method in ["server/discover", "tools/list"] {
+        assert_eq!(find_a_way(&setup, method), ["-32022", "-32600", "initialize"]);
+    }
+    assert!(setup.log().iter().all(|entry| entry["event"] != "opened"), "none of this is a session");
+}
+
+#[test]
+fn the_key_comes_before_every_word_about_revisions() {
+    let setup = Setup::new();
+    let body = json!({ "jsonrpc": "2.0", "id": 1, "method": "server/discover" }).to_string();
+    let reply = setup.request("POST", "/mcp", &[("mcp-protocol-version", NEW)], body.as_bytes());
+    assert_eq!(reply.status, 401);
+    assert!(!reply.body.to_string().contains("2025"), "{}", reply.body);
+}
+
+#[test]
+fn older_clients_notice_nothing_of_the_new_revision() {
+    let setup = Setup::new();
+    let session = setup.open();
+    let bearer = format!("Bearer {TOKEN}");
+    let ask = |session: &str, version: &str, method: &str| {
+        let headers = [("authorization", bearer.as_str()), ("mcp-session-id", session), ("mcp-protocol-version", version)];
+        setup.request("POST", "/mcp", &headers, json!({ "jsonrpc": "2.0", "id": 1, "method": method }).to_string().as_bytes())
+    };
+    assert_eq!(ask(&session, "2025-11-25", "tools/list").status, 200);
+    let lost = ask("gone", "2025-11-25", "tools/list");
+    assert_eq!((lost.status, &lost.body["error"]["code"]), (404, &json!(-32001)), "it has to begin again");
+    // A client that comes back to initialize may still name the version it tried first.
+    for version in [NEW, "2025-11-25"] {
+        assert_eq!(ask("", version, "initialize").body["result"]["protocolVersion"], "2025-11-25");
+    }
+    assert_eq!(ask(&session, NEW, "ping").status, 200, "who has a session is known");
+    let list = &ask(&session, "2025-11-25", "tools/list").body["result"];
+    assert_eq!(list.as_object().unwrap().keys().collect::<Vec<_>>(), ["tools"]);
+}
+
+#[test]
+fn the_guide_is_a_tool_that_every_client_can_use() {
+    let setup = Setup::new();
+    let session = setup.open();
+    let main = setup.done(&session, "zerzura_guide", json!({})).text;
+    assert!(main.starts_with("# ") && !main.contains("description:"), "{main}");
+    let topics = definitions(&setup).iter().find(|tool| tool["name"] == "zerzura_guide").unwrap().clone();
+    assert_eq!(topics["annotations"]["readOnlyHint"], true);
+    let topics = topics["inputSchema"]["properties"]["topic"]["enum"].as_array().unwrap().clone();
+    assert_eq!(topics, ["web", "forms", "files", "problems", "safety", "recipes"]);
+    for topic in topics {
+        assert!(main.contains(&format!("{} (", topic.as_str().unwrap())), "{topic}");
+        let text = setup.done(&session, "zerzura_guide", json!({ "topic": topic })).text;
+        assert!(text.starts_with("# ") && text != main, "{topic}: {text}");
+    }
+    let error = setup.refused(&session, "zerzura_guide", json!({ "topic": "weather" }));
+    assert!(error.starts_with("INVALID_ARGS") && error.contains("web (") && error.contains("Nothing was done"), "{error}");
+    assert!(setup.user.shown().is_empty(), "reading is no work on the screen");
+}
+
+#[test]
+fn the_guide_is_also_there_as_resources_and_as_a_skill() {
+    let setup = Setup::new();
+    let hello = setup.post("", json!({ "id": 1, "method": "initialize" })).body["result"]["capabilities"].clone();
+    assert_eq!(hello, json!({ "tools": {}, "resources": {}, "extensions": { "io.modelcontextprotocol/skills": {} } }));
+    let session = setup.open();
+    let ask = |method: &str, params: Value| setup.post(&session, json!({ "id": 1, "method": method, "params": params })).body;
+    let read = |uri: &Value| {
+        let contents = ask("resources/read", json!({ "uri": uri }))["result"]["contents"].clone();
+        assert_eq!((&contents[0]["uri"], &contents[0]["mimeType"], contents.as_array().unwrap().len()), (uri, &json!("text/markdown"), 1));
+        contents[0]["text"].as_str().unwrap().to_owned()
+    };
+    let resources = ask("resources/list", json!({}))["result"]["resources"].as_array().unwrap().clone();
+    assert_eq!((resources.len(), &resources[0]["uri"]), (7, &json!("skill://zerzura/SKILL.md")));
+    for resource in &resources {
+        assert_eq!(resource["size"], read(&resource["uri"]).len());
+        assert!(resource["name"].is_string() && resource["title"].is_string());
+    }
+    assert_eq!(ask("resources/templates/list", json!({}))["result"]["resourceTemplates"], json!([]));
+
+    let list = ask("skills/list", json!({}))["result"].clone();
+    assert_eq!((&list["resultType"], &list["cacheScope"], list["ttlMs"].is_u64()), (&json!("complete"), &json!("public"), true));
+    let skill = &list["skills"][0];
+    assert_eq!((&skill["frontmatter"]["name"], &skill["uri"]), (&json!("zerzura"), &resources[0]["uri"]));
+    assert!(read(&skill["uri"]).contains(skill["frontmatter"]["description"].as_str().unwrap()));
+    let files = skill["resources"].as_array().unwrap();
+    assert_eq!(files.iter().map(|file| &file["uri"]).collect::<Vec<_>>(), resources.iter().map(|file| &file["uri"]).collect::<Vec<_>>());
+    for file in files {
+        let text = read(&file["uri"]);
+        let digest = zerzura_core::update::fingerprint(text.as_bytes()).unwrap();
+        assert_eq!((&file["digest"], &file["size"]), (&json!(format!("sha256:{digest}")), &json!(text.len())));
+    }
+    assert_eq!(&ask("skills/get", json!({ "uri": skill["uri"] }))["result"]["skill"], skill);
+    for (method, uri) in [
+        ("skills/get", "skill://other/SKILL.md"),
+        ("skills/get", "skill://zerzura/references/web.md"),
+        ("resources/read", "skill://zerzura/../SKILL.md"),
+        ("resources/read", "file:///etc/hosts"),
+        ("resources/read", ""),
+    ] {
+        assert_eq!(ask(method, json!({ "uri": uri }))["error"]["code"], -32602, "{method} {uri}");
+    }
+    assert_eq!(setup.post("", json!({ "id": 1, "method": "skills/list" })).status, 404, "only in a session");
 }
 
 #[test]
@@ -316,13 +482,16 @@ fn the_list_of_tools_is_complete_and_short() {
     assert_eq!(
         names,
         [
+            "zerzura_guide",
             "desktop_list_windows",
             "desktop_find",
             "desktop_snapshot",
             "desktop_screenshot",
             "desktop_wait",
             "desktop_read",
+            "desktop_text",
             "desktop_click",
+            "desktop_hover",
             "desktop_type",
             "desktop_set_value",
             "desktop_press",
@@ -342,6 +511,7 @@ fn the_list_of_tools_is_complete_and_short() {
             "recipe_run",
             "recipe_list",
             "ask_user",
+            "desktop_start",
             "desktop_release",
             "zerzura_mode",
         ]
@@ -352,7 +522,7 @@ fn the_list_of_tools_is_complete_and_short() {
     assert!(ask["description"].as_str().unwrap().contains("always type another answer"));
     // Every session of the assistant reads this list, so it must not grow unnoticed.
     let size = json!(tools).to_string().len();
-    assert!(size < 13_100, "{size}");
+    assert!(size < 15_000, "{size}");
     let about_the_mode = tools.iter().filter(|tool| tool.to_string().to_lowercase().contains("bypass"));
     assert_eq!(about_the_mode.map(|tool| &tool["name"]).collect::<Vec<_>>(), ["zerzura_mode"]);
 }

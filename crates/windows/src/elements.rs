@@ -3,20 +3,22 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
-use std::thread::sleep;
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError, mpsc};
+use std::thread::{self, sleep};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Variant::*;
 use windows::Win32::UI::Accessibility::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, BSTR, HRESULT, Interface};
+use zerzura_core::admin::{as_administrator, is_usual, usual_from_here_on};
 use zerzura_core::platform::*;
 use zerzura_core::{Error, ErrorKind, Result};
 
-use crate::{Desktop, apps, screen};
+use crate::{Desktop, apps, input, screen};
 
 /// How long an app may take to answer at all, and to hand over a whole window.
 const CONNECT_LIMIT: u32 = 2_000;
@@ -24,6 +26,8 @@ const ANSWER_LIMIT: u32 = 8_000;
 /// How long a browser may take to describe its page when it is asked for the first time.
 const PAGE_LIMIT: Duration = Duration::from_millis(2500);
 pub(crate) const CHANGE_LIMIT: Duration = Duration::from_millis(1000);
+/// How long an app may take to be done with an element that was pressed. Many only are when the dialog they show is answered.
+const PRESS_LIMIT: Duration = Duration::from_secs(3);
 /// Deeper than any page. Only a loop in a broken app gets there.
 const DEEPEST: usize = 150;
 
@@ -40,6 +44,12 @@ struct Shared<T>(T);
 unsafe impl<T> Send for Shared<T> {}
 unsafe impl<T> Sync for Shared<T> {}
 
+impl<T> Shared<T> {
+    fn into_inner(self) -> T {
+        self.0
+    }
+}
+
 #[derive(Default)]
 pub struct Reader {
     tools: OnceLock<Shared<Tools>>,
@@ -54,6 +64,9 @@ pub(crate) struct Tools {
     pub walker: IUIAutomationTreeWalker,
     pub everything: IUIAutomationCondition,
     interactive: IUIAutomationCondition,
+    /// What has its text as one piece.
+    with_text: IUIAutomationCondition,
+    passwords: IUIAutomationCondition,
     pub cache: IUIAutomationCacheRequest,
 }
 
@@ -119,6 +132,76 @@ impl Elements for Desktop {
                     unsafe { item.Select() }.map_err(problem)
                 }
             }
+        })
+    }
+
+    fn press(&self, element: ElementId) -> Result<bool> {
+        in_apartment(|| {
+            let target = self.elements.get(element)?;
+            if !unsafe { target.CurrentIsEnabled() }.map_err(problem)?.as_bool() {
+                return Err(Error::new(ErrorKind::Unsupported, "This element is disabled right now. Nothing was done."));
+            }
+            if self.elements.tools()?.is_blocked(&target) {
+                let message = "The window of this element waits until a dialog is answered. Nothing was done. Look at the screen.";
+                return Err(Error::new(ErrorKind::Covered, message));
+            }
+            let way = Shared(Way::to_press(&target)?);
+            let (done, answer) = mpsc::channel();
+            let is_usual = is_usual();
+            // This one ends by itself, at the latest when UI Automation gives up on the app.
+            let press = move || {
+                usual_from_here_on();
+                let go = || {
+                    in_apartment(move || match way.into_inner().go().map_err(problem) {
+                        // It was there just before, so it closed its own window, as OK and Close do.
+                        Err(e) if e.kind == ErrorKind::Stale => Ok(()),
+                        result => result,
+                    })
+                };
+                let _ = done.send(if is_usual { go() } else { as_administrator(go) });
+            };
+            let failed = |_| Error::new(ErrorKind::Failed, "Windows could not start the work for this. Nothing was done. Try again.");
+            thread::Builder::new().spawn(press).map_err(failed)?;
+            match answer.recv_timeout(PRESS_LIMIT) {
+                Ok(result) => result.map(|()| true),
+                Err(mpsc::RecvTimeoutError::Timeout) => Ok(false),
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    Err(Error::new(ErrorKind::Failed, "Pressing the element failed unexpectedly. Take a screenshot."))
+                }
+            }
+        })
+    }
+
+    fn text(&self, root: Root, most: usize) -> Result<Option<Writing>> {
+        in_apartment(|| {
+            let tools = self.elements.tools()?;
+            let (found, area) = match root {
+                Root::Element(id) => {
+                    let target = tools.anew(&self.elements.get(id)?).map_err(problem)?;
+                    let element = whole(&target)?;
+                    if element.states.password {
+                        let message = "This is a password field, and nobody gets to read what is in it.";
+                        return Err(Error::new(ErrorKind::Denied, message));
+                    }
+                    if let Some(writing) = tools.text_of(&target, most)? {
+                        return Ok(Some(writing));
+                    }
+                    // The value of a page is its address, and that of a link too.
+                    if matches!(element.role, Role::TextField | Role::ComboBox | Role::Spinner | Role::Cell) && !element.value.is_empty() {
+                        let is_cut = element.value.chars().count() > most;
+                        return Ok(Some(Writing { text: element.value.chars().take(most).collect(), is_cut }));
+                    }
+                    (tools.find(&target, &tools.with_text).map_err(problem)?, element.bounds)
+                }
+                Root::Window(id) => {
+                    let found = self.elements.read_window(tools, id, &tools.with_text)?;
+                    let mut area = RECT::default();
+                    let window = HWND(id.0 as usize as *mut _);
+                    unsafe { GetWindowRect(window, &mut area) }.map_err(problem)?;
+                    (found, rect(area))
+                }
+            };
+            main_text(found, area).map_or(Ok(None), |main| tools.text_of(&main, most))
         })
     }
 
@@ -302,7 +385,16 @@ impl Tools {
             let everything = automation.RawViewCondition()?;
             cache.SetTreeFilter(&everything)?;
 
-            Ok(Self { interactive: interactive(&automation)?, walker: automation.RawViewWalker()?, automation, everything, cache })
+            let yes = |property| automation.CreatePropertyCondition(property, &VARIANT::from(true));
+            Ok(Self {
+                interactive: interactive(&automation)?,
+                with_text: yes(UIA_IsTextPatternAvailablePropertyId)?,
+                passwords: yes(UIA_IsPasswordPropertyId)?,
+                walker: automation.RawViewWalker()?,
+                automation,
+                everything,
+                cache,
+            })
         }
     }
 
@@ -314,6 +406,65 @@ impl Tools {
                 Err(e) => Err(e),
             }
         }
+    }
+
+    /// The text of this element, when the app has it as one piece, without what is in password fields.
+    fn text_of(&self, target: &IUIAutomationElement, most: usize) -> Result<Option<Writing>> {
+        let Some(pattern) = offered::<IUIAutomationTextPattern>(target, UIA_TextPatternId)? else { return Ok(None) };
+        let fields = self.find(target, &self.passwords).map_err(problem)?;
+        let (mut text, mut is_cut) = (Vec::new(), false);
+        let mut add = |range: &IUIAutomationTextRange| -> windows::core::Result<()> {
+            let left = most.saturating_sub(text.len());
+            let words = unsafe { range.GetText(i32::try_from(left).unwrap_or(i32::MAX)) }?;
+            is_cut |= words.len() >= left;
+            text.extend_from_slice(&words);
+            Ok(())
+        };
+        let mut read = || -> windows::core::Result<bool> {
+            use TextPatternRangeEndpoint_End as END;
+            use TextPatternRangeEndpoint_Start as START;
+            unsafe {
+                let rest = pattern.DocumentRange()?;
+                for field in &fields {
+                    let inside = pattern.RangeFromChild(field)?;
+                    if inside.CompareEndpoints(START, &rest, START)? < 0 {
+                        return Ok(false);
+                    }
+                    let before = rest.Clone()?;
+                    before.MoveEndpointByRange(END, &inside, START)?;
+                    add(&before)?;
+                    rest.MoveEndpointByRange(START, &inside, END)?;
+                }
+                add(&rest).map(|()| true)
+            }
+        };
+        match read() {
+            Ok(true) => Ok(Some(Writing { text: String::from_utf16_lossy(&text), is_cut })),
+            // Where the password is cannot be told, or the app only says that it has such text.
+            Ok(false) => Ok(None),
+            Err(e) if is_nothing(&e) => Ok(None),
+            Err(e) => match problem(e) {
+                e if matches!(e.kind, ErrorKind::Timeout | ErrorKind::Stale | ErrorKind::Denied) => Err(e),
+                _ => Ok(None),
+            },
+        }
+    }
+
+    /// Whether the window of this element takes no clicks, because a dialog it opened comes first.
+    fn is_blocked(&self, target: &IUIAutomationElement) -> bool {
+        let mut raw = target.clone();
+        for _ in 0..DEEPEST {
+            unsafe {
+                if let Ok(handle) = raw.CurrentNativeWindowHandle()
+                    && !handle.is_invalid()
+                {
+                    return !IsWindowEnabled(GetAncestor(handle, GA_ROOT)).as_bool();
+                }
+                let Ok(parent) = self.walker.GetParentElement(&raw) else { return false };
+                raw = parent;
+            }
+        }
+        false
     }
 
     /// The innermost element at the point.
@@ -422,6 +573,63 @@ fn has_page(tools: &Tools, found: &[IUIAutomationElement], area: Rect) -> bool {
             && e.CachedBoundingRectangle().is_ok_and(|bounds| size(rect(bounds).intersect(&area)) * 2 > size(area))
             && tools.walker.GetFirstChildElement(e).is_ok()
     })
+}
+
+/// The one that a window is about: its page, or else the largest text. Nothing when even that takes only a small part of
+/// `area`, as in a form.
+fn main_text(found: Vec<IUIAutomationElement>, area: Rect) -> Option<IUIAutomationElement> {
+    let size = |r: Rect| i64::from(r.width()) * i64::from(r.height());
+    let seen = |e: &IUIAutomationElement| {
+        let bounds = unsafe { e.CachedBoundingRectangle() }.map(rect).unwrap_or_default();
+        size(bounds.intersect(&area))
+    };
+    let is_page = |e: &IUIAutomationElement| unsafe { e.CachedAutomationId() }.is_ok_and(|id| text(&id) == PAGE_ID);
+    let is_open = |e: &IUIAutomationElement| unsafe { e.CachedIsPassword() }.is_ok_and(|secret| !secret.as_bool());
+    // Of several that are alike the last one is taken, and the outermost comes first.
+    let large = found.into_iter().rev().filter(|e| is_open(e) && seen(e) * 3 > size(area));
+    large.max_by_key(|e| (is_page(e), seen(e)))
+}
+
+/// How an app lets an element be pressed.
+enum Way {
+    Invoke(IUIAutomationInvokePattern),
+    Toggle(IUIAutomationTogglePattern),
+    Select(IUIAutomationSelectionItemPattern),
+    /// What older apps call the default action.
+    Usual(IUIAutomationLegacyIAccessiblePattern),
+}
+
+impl Way {
+    fn to_press(target: &IUIAutomationElement) -> Result<Self> {
+        if let Some(way) = offered(target, UIA_InvokePatternId)? {
+            return Ok(Self::Invoke(way));
+        }
+        if let Some(way) = offered(target, UIA_TogglePatternId)? {
+            return Ok(Self::Toggle(way));
+        }
+        if let Some(way) = offered(target, UIA_SelectionItemPatternId)? {
+            return Ok(Self::Select(way));
+        }
+        // Nearly every element offers this one, also when it has no such action.
+        if let Some(way) = offered::<IUIAutomationLegacyIAccessiblePattern>(target, UIA_LegacyIAccessiblePatternId)?
+            && unsafe { way.CurrentDefaultAction() }.is_ok_and(|action| !action.is_empty())
+        {
+            return Ok(Self::Usual(way));
+        }
+        let message = "This element cannot be pressed without the mouse. Nothing was done. Click it with desktop_click.";
+        Err(Error::new(ErrorKind::Unsupported, message))
+    }
+
+    fn go(&self) -> windows::core::Result<()> {
+        input::as_ours(|| unsafe {
+            match self {
+                Self::Invoke(way) => way.Invoke(),
+                Self::Toggle(way) => way.Toggle(),
+                Self::Select(way) => way.Select(),
+                Self::Usual(way) => way.DoDefaultAction(),
+            }
+        })
+    }
 }
 
 /// What can be clicked, typed in or chosen.
@@ -536,8 +744,26 @@ fn whole(raw: &IUIAutomationElement) -> Result<Element> {
         if value.is_empty() {
             value = amount(raw).map(|n| n.to_string()).unwrap_or_default();
         }
+        if value.is_empty() && element.role == Role::ComboBox {
+            // One list that is just being drawn anew must not fail the whole window.
+            value = match chosen(raw) {
+                Err(e) if e.kind == ErrorKind::Timeout => return Err(e),
+                chosen => chosen.unwrap_or_default(),
+            };
+        }
     }
     Ok(Element { value, ..element })
+}
+
+/// What is chosen in a list that opens. Many only tell it like this, and not as their value.
+fn chosen(raw: &IUIAutomationElement) -> Result<String> {
+    let Some(list) = offered::<IUIAutomationSelectionPattern>(raw, UIA_SelectionPatternId)? else { return Ok(String::new()) };
+    let first = || unsafe { list.GetCurrentSelection()?.GetElement(0)?.CurrentName() };
+    match first().map_err(problem) {
+        Ok(name) => Ok(text(&name)),
+        Err(e) if e.kind == ErrorKind::Timeout => Err(e),
+        Err(_) => Ok(String::new()),
+    }
 }
 
 #[expect(non_upper_case_globals, reason = "the names of the Windows constants")]
@@ -619,6 +845,18 @@ pub(crate) fn text(words: &BSTR) -> String {
 fn rect(r: RECT) -> Rect {
     let near = |n: i32| n.clamp(-1_000_000, 1_000_000);
     Rect { left: near(r.left), top: near(r.top), right: near(r.right), bottom: near(r.bottom) }
+}
+
+/// Nothing when the element has no such pattern.
+fn offered<T: Interface>(target: &IUIAutomationElement, id: UIA_PATTERN_ID) -> Result<Option<T>> {
+    match unsafe { target.GetCurrentPatternAs(id) } {
+        Ok(pattern) => Ok(Some(pattern)),
+        Err(e) if is_nothing(&e) => Ok(None),
+        Err(e) => match problem(e) {
+            e if e.kind == ErrorKind::Unsupported => Ok(None),
+            e => Err(e),
+        },
+    }
 }
 
 fn pattern<T: Interface>(target: &IUIAutomationElement, id: UIA_PATTERN_ID, what: &str, instead: &str) -> Result<T> {

@@ -9,13 +9,16 @@ use serde_json::json;
 use super::{Access, Call, Group, Output, Task, Tool, invalid};
 use crate::presence::{Answer, Question};
 use crate::strings::plain;
-use crate::{ErrorKind, Result};
+use crate::{ErrorKind, Result, lock};
 
 pub fn group() -> Group {
     Group {
         advice: "ask_user shows a question on the user's screen. Leave captchas, fingerprints and the Windows password to the user: ask with ask_user, \
 then go on.\n\
-Call desktop_release when your work on the desktop is done, so the user knows that the computer is free again.",
+Before you work on the desktop, call desktop_start and say what you are about to do. Call desktop_release when your work on the desktop \
+is done, so the user knows that the computer is free again.\n\
+IN_USE means that the user is using the computer and the step was not done. Do other work that needs no screen, and try again later. Never \
+repeat a step in a hurry because of it.",
         tools: vec![
             Tool::new::<Ask>(
                 "ask_user",
@@ -34,6 +37,17 @@ to do something themselves. Besides the choices, the user can always type anothe
                     "timeout_seconds": { "type": "integer", "minimum": 15, "maximum": 900, "default": 300 },
                 }),
                 &["question"],
+            )
+            .changes_nothing()
+            .not_in_batch(),
+            Tool::new::<Start>(
+                "desktop_start",
+                "Say that you are about to use the screen, and what for. When the user is using the computer, a small window asks them first. \
+Tells whether you may go on.",
+                json!({
+                    "task": { "type": "string", "minLength": 1, "maxLength": MOST_FOR_A_TASK, "description": "A few words, such as: enter the invoices" },
+                }),
+                &["task"],
             )
             .changes_nothing()
             .not_in_batch(),
@@ -113,6 +127,32 @@ impl Task for Ask {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct Start {
+    task: String,
+}
+
+const MOST_FOR_A_TASK: usize = 80;
+
+impl Task for Start {
+    /// From now on the session counts as using the screen, but it needs no turn yet.
+    fn access(&self) -> Access {
+        Access::Look
+    }
+    fn check(&self) -> Result<()> {
+        if !fits(self.task.trim(), MOST_FOR_A_TASK) || plain(self.task.trim()).lines().count() > 1 {
+            return Err(invalid(format!("task must be 1 to {MOST_FOR_A_TASK} characters in one line.")));
+        }
+        Ok(())
+    }
+    fn run(self, call: &Call) -> Result<Output> {
+        lock(&call.session.permission).begin(self.task);
+        call.pass()?;
+        Ok(Output::text("You may use the screen. Call desktop_release when you are done."))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Release {}
 
 impl Task for Release {
@@ -120,6 +160,7 @@ impl Task for Release {
         Access::Free
     }
     fn run(self, call: &Call) -> Result<Output> {
+        lock(&call.session.permission).end();
         call.session.set_window(None);
         call.hub.forget_refs(call.session);
         call.hub.light.release(&call.session.id);

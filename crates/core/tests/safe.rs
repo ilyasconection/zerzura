@@ -74,6 +74,9 @@ fn a_button_that_got_another_name_is_not_clicked() {
         for (tool, args) in [
             ("desktop_click", json!({ "ref_id": save })),
             ("desktop_act", json!({ "ref_id": save, "action": "select" })),
+            ("desktop_act", json!({ "ref_id": save, "action": "press" })),
+            ("desktop_hover", json!({ "ref_id": save })),
+            ("desktop_click", json!({ "ref_id": save, "hold": "ctrl" })),
             ("desktop_drag", json!({ "from": { "ref_id": save }, "to": { "x": 300, "y": 200 } })),
             ("desktop_click", json!({ "ref_id": save, "effect": "send" })),
         ] {
@@ -128,6 +131,8 @@ fn what_cannot_be_read_is_asked_about() {
     for (tool, args) in [
         ("desktop_click", json!({ "x": 20, "y": 15 })),
         ("desktop_click", json!({ "ref_id": save })),
+        ("desktop_click", json!({ "ref_id": save, "hold": "ctrl" })),
+        ("desktop_act", json!({ "ref_id": save, "action": "press" })),
         ("desktop_press", json!({ "combo": "enter" })),
         ("desktop_press", json!({ "combo": "y" })),
         ("desktop_press", json!({ "combo": "alt+y", "window_id": 1 })),
@@ -326,8 +331,11 @@ fn opening_a_script_in_the_file_explorer_is_asked_about_but_selecting_it_is_not(
         for (title, asks) in [("Downloads", true), (&whole, asks), (&format!("{whole} - File Explorer"), asks)] {
             dialog(&setup, "explorer.exe", title, vec![item(name)]);
             let shown = setup.find(&session, 1, name);
-            for (tool, args) in [("desktop_click", json!({ "ref_id": shown, "count": 2 })), ("desktop_press", json!({ "combo": "enter" }))]
-            {
+            for (tool, args) in [
+                ("desktop_click", json!({ "ref_id": shown, "count": 2 })),
+                ("desktop_act", json!({ "ref_id": shown, "action": "press" })),
+                ("desktop_press", json!({ "combo": "enter" })),
+            ] {
                 if asks {
                     is_asked(&setup, &session, tool, args);
                 } else {
@@ -347,6 +355,7 @@ fn opening_a_script_in_the_file_explorer_is_asked_about_but_selecting_it_is_not(
     dialog(&setup, "explorer.exe", &whole, vec![item("mine")]);
     let mine = setup.find(&session, 1, "mine");
     refused("desktop_click", json!({ "ref_id": mine, "count": 2 }));
+    refused("desktop_act", json!({ "ref_id": mine, "action": "press" }));
     refused("desktop_press", json!({ "combo": "enter" }));
     let address = |value: &str| with_value(with_focus(element(1, Role::TextField, "Address", rect(10, 10, 300, 20))), value);
     for (title, command) in [(whole.as_str(), "mine.exe mode"), (&whole, "mine mode"), ("Downloads", &format!("{whole}/mine.exe mode"))] {
@@ -543,6 +552,63 @@ fn two_quick_clicks_are_a_double_click() {
     dialog(&setup, "editor.exe", "Letter", files());
     goes_on(&setup, &session, "desktop_click", at(10));
     goes_on(&setup, &session, "desktop_click", at(10));
+}
+
+/// The same question for a click, a click with a key held, and a press without the mouse, or none for all of them.
+#[test]
+fn a_press_and_a_click_with_a_key_are_judged_like_a_click() {
+    let setup = Setup::safe();
+    let session = setup.open();
+    let ways = |id: &str| {
+        [
+            ("desktop_click", json!({ "ref_id": id })),
+            ("desktop_click", json!({ "ref_id": id, "hold": "ctrl" })),
+            ("desktop_click", json!({ "ref_id": id, "hold": ["shift"] })),
+            ("desktop_act", json!({ "ref_id": id, "action": "press" })),
+        ]
+    };
+    for (app, title, role, name, asks) in [
+        ("shop.exe", "Cart", Role::Button, "Pay now", true),
+        ("mail.exe", "Letter", Role::Button, "Send", true),
+        ("editor.exe", "Letter", Role::MenuItem, "Delete", true),
+        ("editor.exe", "Letter", Role::Button, "Bold", false),
+        ("chrome.exe", "Page", Role::MenuItem, "Inspect", true),
+        ("chrome.exe", "Page", Role::Link, "Proceed to www.bank.example.com (unsafe)", true),
+        ("chrome.exe", "Page", Role::Link, "Why unsafe sites are shown", false),
+        ("SearchHost.exe", "Search", Role::Option, "x, Windows Batch File", true),
+        ("explorer.exe", "Documents", Role::MenuItem, "Run with PowerShell", true),
+    ] {
+        dialog(&setup, app, title, vec![shown(role, name, 10)]);
+        let id = setup.find(&session, 1, name);
+        let mut questions = Vec::new();
+        for (tool, args) in ways(&id) {
+            if asks {
+                questions.push(is_asked(&setup, &session, tool, args));
+            } else {
+                goes_on(&setup, &session, tool, args);
+            }
+        }
+        assert!(questions.windows(2).all(|pair| pair[0] == pair[1]), "{name}: {questions:?}");
+        goes_on(&setup, &session, "desktop_hover", json!({ "ref_id": id }));
+    }
+    let elevated = |setup: &Setup| setup.desktop.change(|d| d.windows[0].elevated = true);
+    dialog(&setup, "editor.exe", "Letter", vec![shown(Role::Button, "Bold", 10)]);
+    let bold = setup.find(&session, 1, "Bold");
+    elevated(&setup);
+    let before = (asked(&setup), setup.actions().len());
+    for (tool, args) in ways(&bold).into_iter().chain([("desktop_hover", json!({ "ref_id": bold }))]) {
+        assert!(setup.refused(&session, tool, args).contains("runs as administrator"));
+    }
+    assert_eq!(before, (asked(&setup), setup.actions().len()));
+
+    // One click in a terminal does nothing, but another button can paste there, and so could a click with a key.
+    dialog(&setup, "WindowsTerminal.exe", "Terminal", vec![shown(Role::Text, "output", 10)]);
+    is_asked(&setup, &session, "desktop_click", json!({ "x": 20, "y": 15, "hold": "shift" }));
+    // The entry of a file is opened by a press, as by a double click.
+    dialog(&setup, "explorer.exe", "Downloads", vec![shown(Role::Option, "update.bat", 10)]);
+    let file = setup.find(&session, 1, "update.bat");
+    goes_on(&setup, &session, "desktop_click", json!({ "ref_id": file, "hold": "ctrl" }));
+    is_asked(&setup, &session, "desktop_act", json!({ "ref_id": file, "action": "press" }));
 }
 
 #[test]
@@ -829,6 +895,10 @@ fn scripts_and_the_tools_for_makers_of_pages_are_asked_about_in_a_browser() {
     is_asked(&setup, &session, "desktop_type", json!({ "text": ":alert(1)" }));
     dialog(&setup, "chrome.exe", "Page", field("javascript:alert(1)"));
     is_asked(&setup, &session, "desktop_press", json!({ "combo": "enter" }));
+    // On the list below it.
+    is_asked(&setup, &session, "desktop_click", json!({ "x": 50, "y": 200, "window_id": 1 }));
+    dialog(&setup, "chrome.exe", "Page", field("example.com"));
+    goes_on(&setup, &session, "desktop_click", json!({ "x": 50, "y": 200, "window_id": 1 }));
     // From behind.
     dialog(&setup, "chrome.exe", "Page", field(":alert(1)"));
     is_asked(&setup, &session, "desktop_type", json!({ "text": "javascript" }));

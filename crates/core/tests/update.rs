@@ -99,7 +99,7 @@ fn a_new_version_is_offered_once_and_installed_after_a_click() {
 
 #[test]
 fn only_a_click_on_install_counts() {
-    for answer in [Answer::Closed, Answer::TimedOut, Answer::Text("Install".into()), click("Later"), click("install")] {
+    for answer in [Answer::Closed, Answer::Text("Install".into()), click("Later"), click("install")] {
         let source = Source::new(false);
         source.publish("3.1.0", "new");
         source.setup.user.answer(answer.clone());
@@ -107,6 +107,18 @@ fn only_a_click_on_install_counts() {
         source.look();
         assert_eq!((source.offers().len(), source.started()), (1, 0), "{answer:?}");
     }
+}
+
+#[test]
+fn an_offer_that_nobody_saw_comes_back() {
+    let source = Source::new(false);
+    source.publish("3.1.0", "new");
+    source.setup.user.answer(Answer::TimedOut);
+    source.look();
+    source.setup.user.answer(click("Later"));
+    source.look();
+    source.look();
+    assert_eq!((source.offers().len(), source.started()), (2, 0));
 }
 
 #[test]

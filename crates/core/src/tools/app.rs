@@ -25,8 +25,8 @@ pub fn group() -> Group {
     let number = json!({ "type": "integer" });
     Group {
         advice: "Web pages: use the browser the user already has open, where they are signed in. Press ctrl+n in one of its windows, so your window \
-has the same profile, and leave the user's own tabs alone. Go to an address with ctrl+l. To read a whole page, press ctrl+a and ctrl+c, then \
-desktop_clipboard get, all in one desktop_batch. Close your window when done.\n\
+has the same profile, and leave the user's own tabs alone. Go to an address with ctrl+l. To read a whole page, use desktop_text. \
+Close your window when done.\n\
 To give files to a web page, click its upload button and set the full path in the file name field of the window that opens. For several files, put \
 each path in double quotes, with a space in between.",
         tools: vec![
@@ -234,7 +234,9 @@ fn wait_for_window(call: &Call, before: &HashMap<WindowId, (String, bool)>, pid:
     loop {
         if let Some((window, new)) = its_window(before, &call.platform().windows()?, pid, started.elapsed()) {
             let how = if new { "Opened" } else { "Opened in a window that was already there" };
-            if new && !window.focused {
+            if new && window.focused {
+                call.named(window.id);
+            } else if new {
                 // Windows may leave a new window behind the others.
                 call.enter(window.id)?;
             }

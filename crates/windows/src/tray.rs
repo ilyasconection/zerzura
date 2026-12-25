@@ -1,11 +1,12 @@
 //! The icon next to the clock. It shows the mode, and its menu changes it.
 //!
-//! The menu only starts `zerzura mode safe` or `zerzura mode bypass`, because the server is off while the mode changes. For
-//! Bypass that program asks the user first.
+//! For the mode, the menu only starts `zerzura mode safe` or `zerzura mode bypass`, because the server is off while it changes.
+//! For Bypass that program asks the user first. Whether the user is asked while using the computer changes at once.
 
 use std::cell::Cell;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
+use std::sync::Weak;
 use std::sync::mpsc::{Receiver, channel};
 use std::thread;
 use std::time::Duration;
@@ -19,6 +20,7 @@ use windows::core::{HSTRING, PCWSTR, w};
 use zerzura_core::admin;
 use zerzura_core::install::Setup;
 use zerzura_core::mode::Mode;
+use zerzura_core::session::Hub;
 use zerzura_core::strings::Strings;
 
 use crate::install::{is_the_installed_server, start_with_usual_rights};
@@ -41,7 +43,7 @@ pub struct Tray {
 impl Tray {
     /// Only for the server that is installed: the choice would not count for any other one. Without the icon everything
     /// else still works, so nothing is said when it cannot be shown.
-    pub fn new(setup: &Setup, settings: &Path, mode: Mode, language: &str) -> Option<Self> {
+    pub fn new(setup: &Setup, settings: &Path, mode: Mode, language: &str, hub: Weak<Hub>) -> Option<Self> {
         if !is_the_installed_server(setup, settings) {
             return None;
         }
@@ -53,7 +55,7 @@ impl Tray {
             .spawn(move || {
                 admin::usual_from_here_on();
                 let _end = end;
-                if let Ok(icon) = Icon::new(program, strings, mode) {
+                if let Ok(icon) = Icon::new(program, strings, mode, hub) {
                     let _ = ready.send(icon.window.0 as isize);
                     live(icon);
                 }
@@ -74,6 +76,7 @@ struct Icon {
     program: PathBuf,
     strings: &'static Strings,
     mode: Mode,
+    hub: Weak<Hub>,
     window: HWND,
     taskbar_created: u32,
 }
@@ -110,7 +113,7 @@ fn live(icon: Icon) {
 }
 
 impl Icon {
-    fn new(program: PathBuf, strings: &'static Strings, mode: Mode) -> windows::core::Result<Self> {
+    fn new(program: PathBuf, strings: &'static Strings, mode: Mode, hub: Weak<Hub>) -> windows::core::Result<Self> {
         let class = w!("ZerzuraTray");
         unsafe {
             let instance = GetModuleHandleW(None)?.into();
@@ -122,7 +125,7 @@ impl Icon {
             for message in [CALLED, taskbar_created] {
                 let _ = ChangeWindowMessageFilterEx(window, message, MSGFLT_ALLOW, None);
             }
-            Ok(Self { program, strings, mode, window, taskbar_created })
+            Ok(Self { program, strings, mode, hub, window, taskbar_created })
         }
     }
 
@@ -177,10 +180,22 @@ impl Icon {
         let (mode, name) = match picked {
             1 => (Mode::Safe, "safe"),
             2 => (Mode::Bypass, "bypass"),
+            3 => return self.switch_question(),
             _ => return,
         };
         if mode != self.mode {
             let _ = start_with_usual_rights(&self.program, &["mode", name]);
+        }
+    }
+
+    /// Whether the user is asked while using the computer.
+    fn asks_first(&self) -> Option<bool> {
+        self.hub.upgrade()?.asks_first()
+    }
+
+    fn switch_question(&self) {
+        if let (Some(hub), Some(asks_first)) = (self.hub.upgrade(), self.asks_first()) {
+            hub.ask_first(!asks_first);
         }
     }
 
@@ -191,6 +206,11 @@ impl Icon {
             for (number, text, mode) in [(1, self.strings.safe, Mode::Safe), (2, self.strings.bypass, Mode::Bypass)] {
                 let check = if mode == self.mode { MF_CHECKED } else { MF_UNCHECKED };
                 let _ = AppendMenuW(menu, MF_STRING | check, number, &HSTRING::from(text));
+            }
+            if let Some(asks_first) = self.asks_first() {
+                let check = if asks_first { MF_CHECKED } else { MF_UNCHECKED };
+                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+                let _ = AppendMenuW(menu, MF_STRING | check, 3, &HSTRING::from(self.strings.ask_first));
             }
             // Without the window in front, the menu stays open when the user clicks somewhere else.
             let _ = SetForegroundWindow(self.window);

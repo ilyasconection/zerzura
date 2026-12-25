@@ -6,7 +6,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::consent::{PretendSeal, Seal};
 use crate::platform::*;
@@ -23,6 +23,8 @@ pub enum Event {
     FocusWindow(WindowId),
     ChangeWindow(WindowId, WindowChange),
     Act(ElementId, ElementAction),
+    /// An element was pressed without the mouse.
+    PressElement(ElementId),
     /// A secret was filled in. The value is not told, because a real app does not tell either.
     Fill(ElementId),
     Launch(Launch),
@@ -52,6 +54,8 @@ pub struct Desktop {
     /// The window an element belongs to, and the element. Later ones lie on top.
     pub elements: Vec<(WindowId, Element)>,
     pub pointer: Point,
+    /// When a person last used the mouse or the keyboard. `None` when the system does not tell.
+    pub person: Option<Instant>,
     /// Colours the screen shows one after the other, one per capture. The last one stays.
     pub frames: Vec<u8>,
     /// Where the next element that is located has moved to, one per call. The last one stays.
@@ -70,6 +74,10 @@ pub struct Desktop {
     pub unreadable: bool,
     pub paint: Option<Paint>,
     pub captures: usize,
+    /// The text that an app gives for one of its elements as one piece. That of a window is the first in it.
+    pub texts: Vec<(ElementId, String)>,
+    /// The app is not done with an element that is pressed, because it shows a dialog.
+    pub stays_busy: bool,
     /// Text that is only drawn, and its place on the screen.
     pub writing: Vec<(String, Rect)>,
     /// The area of the last capture.
@@ -360,6 +368,9 @@ impl Input for Fake {
     fn character(&self, character: char) -> Result<()> {
         self.record(Event::Character(character))
     }
+    fn person_seen(&self) -> Result<Option<Duration>> {
+        Ok(self.change(|d| d.person.map(|last| last.elapsed())))
+    }
 }
 
 impl Elements for Fake {
@@ -400,6 +411,25 @@ impl Elements for Fake {
                 }
             }
             Ok(())
+        })
+    }
+    fn press(&self, element: ElementId) -> Result<bool> {
+        self.change(|d| locate(d, element))?;
+        self.perform(Event::PressElement(element), |d| Ok(!d.stays_busy))
+    }
+    fn text(&self, root: Root, most: usize) -> Result<Option<Writing>> {
+        self.look_inside(|d| {
+            if let Root::Element(id) = root
+                && d.elements.iter().find(|(_, e)| e.id == id).ok_or_else(gone)?.1.states.password
+            {
+                return Err(Error::new(ErrorKind::Denied, "This is a password field."));
+            }
+            let is_meant = |id: ElementId| match root {
+                Root::Element(element) => element == id,
+                Root::Window(window) => d.elements.iter().any(|(w, e)| *w == window && e.id == id),
+            };
+            let found = d.texts.iter().find(|(id, _)| is_meant(*id));
+            Ok(found.map(|(_, text)| Writing { text: text.chars().take(most).collect(), is_cut: text.chars().count() > most }))
         })
     }
     fn focused(&self) -> Result<Option<Element>> {

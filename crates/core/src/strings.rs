@@ -23,6 +23,16 @@ pub struct Strings {
     at: &'static str,
     folder: &'static str,
     left_out: &'static str,
+    /// After the name of an assistant.
+    wants: &'static str,
+    use_screen: &'static str,
+    own_words: &'static str,
+    in_use: &'static str,
+    not_before: &'static str,
+    pub wait_for_me: &'static str,
+    pub not_now: &'static str,
+    /// In the menu of the icon.
+    pub ask_first: &'static str,
     /// In the order of [`Effect`].
     effects: [&'static str; 9],
     /// `{version}` and `{folder}` are filled in.
@@ -116,6 +126,14 @@ static ENGLISH: Strings = Strings {
     at: "in",
     folder: "in the folder",
     left_out: "characters in the middle are not shown",
+    wants: "wants to",
+    use_screen: "use the mouse and the screen",
+    own_words: "In its own words:",
+    in_use: "You seem to be using this computer right now.",
+    not_before: "You did not allow it before.",
+    wait_for_me: "Wait until I'm done",
+    not_now: "Don't",
+    ask_first: "Ask first when I'm using the computer",
     effects: [
         "pay or order something",
         "delete something",
@@ -209,6 +227,14 @@ static INDONESIAN: Strings = Strings {
     at: "di",
     folder: "di folder",
     left_out: "huruf di tengah tidak ditampilkan",
+    wants: "ingin",
+    use_screen: "memakai mouse dan layar",
+    own_words: "Kata asisten:",
+    in_use: "Sepertinya Anda sedang memakai komputer ini.",
+    not_before: "Sebelumnya Anda tidak mengizinkannya.",
+    wait_for_me: "Tunggu saya selesai",
+    not_now: "Jangan",
+    ask_first: "Tanya dulu saat saya memakai komputer",
     effects: [
         "membayar atau memesan sesuatu",
         "menghapus sesuatu",
@@ -321,6 +347,15 @@ impl Strings {
         format!("{}\n\n{}", text.trim_end(), self.allow_it)
     }
 
+    /// Asks for the mouse and the screen. The name and the task come from the other side, so they are shown as quotes.
+    pub fn may_use_screen(&self, client: Option<&str>, task: Option<&str>, is_in_use: bool) -> String {
+        let quote = |text: &str, most| format!("\"{}\"", middle_out(text, most).0);
+        let who = client.map_or_else(|| self.wants_to.into(), |name| format!("{} {}", quote(name, LONGEST_NAME), self.wants));
+        let task = task.map(|task| format!("\n{} {}", self.own_words, quote(task, LONGEST_PLACE))).unwrap_or_default();
+        let why = if is_in_use { self.in_use } else { self.not_before };
+        format!("{who} {}.{task}\n\n{why}\n\n{}", self.use_screen, self.allow_it)
+    }
+
     /// Asks about filling in one value of a secret. `elsewhere` is where its kind was used so far, when this place is new.
     pub fn may_fill(&self, secret: &str, field: &str, place: &Place, elsewhere: Option<&[Place]>) -> String {
         let quote = |name: &str| format!("\"{}\"", middle_out(name, LONGEST_PLACE).0);
@@ -376,6 +411,7 @@ impl Strings {
 
 const LONGEST_WHAT: usize = 300;
 const LONGEST_PLACE: usize = 80;
+const LONGEST_NAME: usize = 40;
 const MOST_PLACES: usize = 3;
 const MOST_NAMES: usize = 12;
 
@@ -447,6 +483,22 @@ mod tests {
             "Your assistant wants to delete something.\nYour assistant itself calls it: send something to other people.\n\nAllow this?"
         );
         assert_eq!(both(Effect::Pay, Effect::Pay), "Your assistant wants to pay or order something.\n\nAllow this?");
+    }
+
+    #[test]
+    fn who_wants_the_screen_and_what_for_is_shown_as_a_quote() {
+        let ask = |language, client, task, is_in_use| Strings::of(language).may_use_screen(client, task, is_in_use);
+        assert_eq!(
+            ask("en", Some("Helper\n\u{202e}One"), Some("enter  the invoices"), true),
+            "\"Helper One\" wants to use the mouse and the screen.\nIn its own words: \"enter the invoices\"\n\n\
+             You seem to be using this computer right now.\n\nAllow this?"
+        );
+        assert_eq!(
+            ask("id", None, None, false),
+            "Asisten ingin memakai mouse dan layar.\n\nSebelumnya Anda tidak mengizinkannya.\n\nIzinkan?"
+        );
+        let text = ask("en", Some(&"n".repeat(500)), Some(&"t".repeat(500)), true);
+        assert!(text.chars().count() < 300, "{text}");
     }
 
     #[test]

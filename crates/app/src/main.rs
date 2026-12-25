@@ -7,7 +7,8 @@ mod console;
 #[cfg(windows)]
 mod manage;
 
-use std::path::Path;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 #[cfg(windows)]
@@ -23,7 +24,7 @@ use zerzura_core::platform::Platform;
 use zerzura_core::presence::Presence;
 use zerzura_core::server::{Server, listen};
 use zerzura_core::session::Hub;
-use zerzura_core::{Error, ErrorKind, Result, tools};
+use zerzura_core::{Error, ErrorKind, Result, bridge, tools};
 #[cfg(windows)]
 use zerzura_windows::{
     admin::{AsAdministrator, Start, before_serving, is_administrator},
@@ -54,6 +55,7 @@ fn main() -> ExitCode {
             #[cfg(windows)]
             zerzura_windows::admin::write_down(&settings, &e.message);
         }),
+        Command::Connect { settings } => connect(settings).inspect_err(|e| say(&e.message)),
         #[cfg(windows)]
         Command::Keep { settings } => manage::keep(&settings),
         #[cfg(windows)]
@@ -80,14 +82,27 @@ fn main() -> ExitCode {
     if result.is_ok() { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }
 
-#[cfg(windows)]
 fn say(text: &str) {
+    if std::env::args_os().nth(1).is_some_and(|name| name == command::CONNECT) {
+        // At stdout, a client expects nothing but its own messages. Nobody has to be there to read this.
+        let _ = writeln!(std::io::stderr(), "{text}");
+        return;
+    }
+    #[cfg(windows)]
     console::say(text);
+    #[cfg(not(windows))]
+    println!("{text}");
 }
 
-#[cfg(not(windows))]
-fn say(text: &str) {
-    println!("{text}");
+/// Opens no window, and neither starts nor installs anything.
+fn connect(settings: Option<PathBuf>) -> Result<()> {
+    #[cfg(windows)]
+    let installed = || Ok(setup(VERSION)?.settings());
+    #[cfg(not(windows))]
+    let installed = || Err(not_here());
+    let settings = settings.map_or_else(installed, Ok)?;
+    bridge::run(&settings, bridge::TO_COME_BACK, std::io::stdin().lock(), std::io::stdout())
+        .map_err(|e| Error::new(ErrorKind::Failed, format!("Could not read what the client says: {e}.")))
 }
 
 #[cfg(not(windows))]
@@ -140,7 +155,7 @@ fn serve(settings: &Path, fake: bool) -> Result<()> {
         *hub.mode_window.lock().unwrap_or_else(PoisonError::into_inner) = zerzura_windows::install::mode_window(&setup(VERSION)?, settings);
     }
     #[cfg(windows)]
-    let tray = if fake { None } else { zerzura_windows::Tray::new(&setup(VERSION)?, settings, mode, &language) };
+    let tray = if fake { None } else { zerzura_windows::Tray::new(&setup(VERSION)?, settings, mode, &language, Arc::downgrade(&hub)) };
     #[cfg(windows)]
     let ending = zerzura_windows::install::Ending::new()?;
     let server = Server::start(hub, listener).map_err(|e| Error::new(ErrorKind::Failed, format!("Could not start: {e}.")))?;

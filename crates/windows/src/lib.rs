@@ -83,7 +83,49 @@ pub(crate) fn refused(what: &str, error: windows::core::Error) -> zerzura_core::
 /// Everything that can be decided without asking Windows, so it is tested on any system.
 #[cfg(any(windows, test))]
 mod rules {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
+
     use zerzura_core::platform::{Key, MouseButton, Rect};
+
+    /// When a person used the mouse or the keyboard last. Windows counts what is sent from here too, and does not tell who
+    /// it was. All times are in milliseconds since Windows started.
+    pub struct LastInput {
+        ours: AtomicU64,
+        /// 0 for nobody yet.
+        person: AtomicU64,
+    }
+
+    impl LastInput {
+        /// Input this soon after our own is most likely our own, because clocks and counting are not that exact.
+        const OURS: u64 = 100;
+        /// By how much the time of an input can be ahead of the clock.
+        const AHEAD: u32 = 10_000;
+
+        pub const fn new() -> Self {
+            Self { ours: AtomicU64::new(0), person: AtomicU64::new(0) }
+        }
+
+        /// Something was sent from here.
+        pub fn sent(&self, now: u64) {
+            self.ours.fetch_max(now, Ordering::AcqRel);
+        }
+
+        /// `last` is the time of the last input as Windows tells it: in 32 bits, so it starts over every 49 days.
+        pub fn look(&self, now: u64, last: u32) {
+            let ago = (now as u32).wrapping_sub(last);
+            let ago = if ago > u32::MAX - Self::AHEAD { 0 } else { ago };
+            let last = now.saturating_sub(ago.into());
+            if last > self.ours.load(Ordering::Acquire) + Self::OURS {
+                self.person.fetch_max(last, Ordering::AcqRel);
+            }
+        }
+
+        pub fn person_ago(&self, now: u64) -> Option<Duration> {
+            let person = self.person.load(Ordering::Acquire);
+            (person > 0).then(|| Duration::from_millis(now.saturating_sub(person)))
+        }
+    }
 
     /// Where a pixel lies on the scale of 0 to 65535 that spans all screens together.
     /// Aims a quarter into the pixel: Windows cuts off the remainder, and this also holds if it rounds.
@@ -365,6 +407,59 @@ mod rules {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        fn ago(input: &LastInput, now: u64) -> Option<u64> {
+            input.person_ago(now).map(|ago| ago.as_millis() as u64)
+        }
+
+        #[test]
+        fn a_person_is_told_from_what_was_sent_from_here() {
+            let input = LastInput::new();
+            assert_eq!(ago(&input, 5_000), None);
+            input.look(5_000, 4_000);
+            assert_eq!(ago(&input, 5_000), Some(1_000), "before anything was sent from here, it was a person");
+            input.sent(6_000);
+            // Windows counts it a little later.
+            for last in [5_990, 6_000, 6_016, 6_100] {
+                input.look(9_000, last);
+                assert_eq!(ago(&input, 9_000), Some(5_000), "{last} is our own");
+            }
+            input.look(9_000, 6_101);
+            assert_eq!(ago(&input, 9_000), Some(2_899));
+        }
+
+        #[test]
+        fn a_person_is_remembered_when_something_is_sent_after_that() {
+            let input = LastInput::new();
+            input.sent(1_000);
+            input.look(2_000, 1_900);
+            input.sent(2_000);
+            input.look(2_500, 2_000);
+            assert_eq!(ago(&input, 2_500), Some(600));
+            input.sent(3_000);
+            // An answer that comes late does not turn the time back.
+            input.sent(2_900);
+            input.look(3_050, 3_050);
+            assert_eq!(ago(&input, 3_050), Some(1_150));
+        }
+
+        #[test]
+        fn the_short_clock_of_windows_may_start_over() {
+            const ROUND: u64 = 1 << 32;
+            let input = LastInput::new();
+            input.sent(ROUND - 5_000);
+            input.look(ROUND + 1_000, u32::MAX - 999);
+            assert_eq!(ago(&input, ROUND + 1_000), Some(2_000), "just before it started over");
+            input.look(ROUND + 1_000, 400);
+            assert_eq!(ago(&input, ROUND + 1_000), Some(600), "just after");
+            input.look(3 * ROUND + 50, 60);
+            assert_eq!(ago(&input, 3 * ROUND + 50), Some(0), "a little ahead of the clock is now, and not 49 days ago");
+            let input = LastInput::new();
+            // Longer ago than half a round.
+            input.sent(10_000);
+            input.look(3_000_000_000, 20_000);
+            assert_eq!(ago(&input, 3_000_000_000), Some(2_999_980_000));
+        }
 
         #[test]
         fn a_pointer_position_lands_on_its_own_pixel() {

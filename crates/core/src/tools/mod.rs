@@ -16,13 +16,15 @@ use crate::presence::{Answer, Light, Question};
 use crate::session::{Hub, Session};
 use crate::settle::{Calm, settle};
 use crate::strings::Request;
-use crate::{Cancel, Error, ErrorKind, Result, lock};
+use crate::turn::Turn;
+use crate::{Cancel, Error, ErrorKind, Result, in_use, lock};
 
 mod act;
 mod app;
 mod ask;
 mod batch;
 mod files;
+mod guide;
 mod look;
 mod mode;
 mod picture;
@@ -30,6 +32,7 @@ mod read;
 mod recipe;
 mod record;
 mod secret;
+mod text;
 
 use look::Find;
 
@@ -52,8 +55,10 @@ pub fn for_secrets() -> Group {
 
 pub fn all() -> Vec<Group> {
     vec![
+        guide::group(),
         look::group(),
         read::group(),
+        text::group(),
         act::group(),
         app::group(),
         files::group(),
@@ -317,6 +322,17 @@ impl Permit for Watch<'_> {
     }
 }
 
+/// Why a step has to say which window it means.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lost {
+    /// The session's own window could not be brought back, so what is in front may be another session's.
+    ToAnother,
+    /// The same, but after the user was at work.
+    ToUser,
+    /// The session had no window yet, and the user was at work. So what has the keyboard is most likely the user's.
+    NeverHad,
+}
+
 /// Everything a tool can reach while it runs.
 pub struct Call<'a> {
     pub hub: &'a Hub,
@@ -325,14 +341,35 @@ pub struct Call<'a> {
     watch: Watch<'a>,
     /// How much longer this call may wait in all, when that is limited.
     patience: Cell<Option<Duration>>,
-    /// The session's own window could not be brought back, so what is in front may be another session's.
-    lost: Cell<bool>,
+    lost: Cell<Option<Lost>>,
+    /// The screen, for a call that uses it.
+    turn: Cell<Option<Turn>>,
+    /// Since when.
+    began: Cell<Option<Instant>>,
+    /// The user was at work since this session last had the screen, so a place on it may show something else by now.
+    after_user: Cell<bool>,
+    /// What was in front before the last step of a series.
+    front_before: Cell<Option<WindowId>>,
+    /// How long this call was held up so far because the user was using the computer.
+    held_up: Cell<Duration>,
 }
 
 impl<'a> Call<'a> {
     pub fn new(hub: &'a Hub, session: &'a Session, cancel: &'a Cancel) -> Self {
         let watch = Watch { cancel, light: &hub.light, seen: Mutex::default() };
-        Self { hub, session, cancel, watch, patience: Cell::new(None), lost: Cell::new(false) }
+        Self {
+            hub,
+            session,
+            cancel,
+            watch,
+            patience: Cell::new(None),
+            lost: Cell::new(None),
+            turn: Cell::new(None),
+            began: Cell::new(None),
+            after_user: Cell::new(false),
+            front_before: Cell::new(None),
+            held_up: Cell::new(Duration::ZERO),
+        }
     }
 
     pub fn platform(&self) -> &'a dyn Platform {
@@ -364,35 +401,120 @@ impl<'a> Call<'a> {
         result
     }
 
-    pub(crate) fn begin_turn(&self, follows_another: bool) -> Result<()> {
-        let Some(window) = self.session.window().filter(|_| follows_another) else { return Ok(()) };
-        if self.platform().foreground()? == Some(window) {
+    /// Returns when the user is not using the computer, or does not mind.
+    pub(crate) fn pass(&self) -> Result<()> {
+        in_use::pass(self.hub, self.session, self.cancel, &self.held_up)
+    }
+
+    /// Waits for the screen, and first for the user. Others can have the screen in the meantime.
+    pub(crate) fn take_turn(&self) -> Result<()> {
+        loop {
+            self.pass()?;
+            let turn = self.hub.turns.take(&self.session.id, self.cancel)?;
+            // Waiting for others can take minutes, and the user can be back by now.
+            match in_use::may_go(self.hub, self.session) {
+                Ok(true) => {
+                    let follows_another = turn.follows_another();
+                    self.turn.set(Some(turn));
+                    return self.begin_turn(follows_another);
+                }
+                Ok(false) => turn.give_back(),
+                Err(e) => {
+                    turn.give_back();
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    /// Before each step of a series, because the user can be back.
+    pub(crate) fn next_step(&self) -> Result<()> {
+        let front = self.platform().foreground()?;
+        if in_use::may_go(self.hub, self.session)? {
+            self.front_before.set(front);
             return Ok(());
         }
-        let open = self.platform().windows()?.iter().any(|w| w.id == window);
-        self.check()?;
-        if !open || self.platform().focus_window(window).is_err() {
-            self.session.set_window(None);
-            self.lost.set(true);
+        // Either the last step or the user can have brought another window to the front.
+        let is_mine = front.is_some() && (front == self.session.window() || front == self.front_before.get());
+        if is_mine {
+            self.session.set_window(front);
+        }
+        lock(&self.session.permission).had_screen = Some(Instant::now());
+        drop(self.turn.take());
+        self.take_turn()?;
+        if !is_mine {
+            self.lost.set(Some(Lost::ToUser));
         }
         Ok(())
     }
 
+    fn begin_turn(&self, follows_another: bool) -> Result<()> {
+        let after_user = in_use::was_there_since(self.hub, self.session)?;
+        self.after_user.set(after_user);
+        self.began.set(Some(Instant::now()));
+        match self.session.window() {
+            Some(window) if (follows_another || after_user) && self.platform().foreground()? != Some(window) => {
+                let open = self.platform().windows()?.iter().any(|w| w.id == window);
+                self.check()?;
+                if !open || self.platform().focus_window(window).is_err() {
+                    self.session.set_window(None);
+                    self.lost.set(Some(if after_user { Lost::ToUser } else { Lost::ToAnother }));
+                }
+            }
+            None if after_user => self.lost.set(Some(Lost::NeverHad)),
+            _ => {}
+        }
+        lock(&self.session.permission).interrupted = false;
+        Ok(())
+    }
+
     /// The session goes on in the window that is in front now, such as a dialog it opened. Another session's
-    /// window only counts when this one named it.
+    /// window only counts when this one named it, and one that the user may have gone to does not count.
     pub(crate) fn end_turn(&self) {
+        // Without it, somebody else is using the screen.
+        let Some(_turn) = self.turn.take() else { return };
+        lock(&self.session.permission).had_screen = Some(Instant::now());
         if let Ok(Some(front)) = self.platform().foreground()
-            && !self.lost.get()
+            && self.lost.get().is_none()
             && !self.platform().is_own(front)
             && (self.session.window() == Some(front) || !self.hub.is_anothers(front, self.session))
         {
-            self.session.set_window(Some(front));
+            if self.user_came() && !self.is_same_app(front) {
+                lock(&self.session.permission).interrupted = true;
+            } else {
+                self.session.set_window(Some(front));
+            }
         }
+    }
+
+    /// Whether the user did something during this turn, other than answering a question.
+    fn user_came(&self) -> bool {
+        let last = if self.hub.person.is_watched() { self.hub.person.last_seen(self.platform()) } else { Ok(None) };
+        self.began.get().is_some_and(|began| last.map_or(true, |last| last.is_some_and(|last| last > began)))
+    }
+
+    /// Whether this window belongs to the program the session works in.
+    fn is_same_app(&self, window: WindowId) -> bool {
+        let Some(mine) = self.session.window() else { return false };
+        let Ok(windows) = self.platform().windows() else { return mine == window };
+        let pid = |id: WindowId| windows.iter().find(|other| other.id == id).map(|window| window.pid);
+        mine == window || pid(mine).is_some_and(|mine| pid(window) == Some(mine))
+    }
+
+    /// For a step that says a place and no window. What the session saw there can be gone by now.
+    pub fn is_still_there(&self, window: Option<WindowId>) -> Result<()> {
+        self.not_anothers(window)?;
+        if self.after_user.get() && (window.is_none() || window != self.session.window()) {
+            let message = "The user was using the computer since you last looked, so something else may be at this place now. Nothing was done. \
+                           Look again, then pass window_id or a ref.";
+            return Err(Error::new(ErrorKind::Stale, message));
+        }
+        Ok(())
     }
 
     /// The step says itself which window it is for.
     pub fn named(&self, window: WindowId) {
-        self.lost.set(false);
+        self.lost.set(None);
         self.session.set_window(Some(window));
     }
 
@@ -463,11 +585,18 @@ impl<'a> Call<'a> {
 
     /// For a step that names no window: it would reach whatever is there, which must not be another session's.
     pub fn not_anothers(&self, window: Option<WindowId>) -> Result<()> {
-        if self.lost.get() {
-            return Err(Error::new(
-                ErrorKind::Stale,
-                "Your window is gone, and another session used the screen since. Nothing was done. Look again, then pass window_id or a ref.",
-            ));
+        let lost = match self.lost.get() {
+            Some(Lost::ToAnother) => {
+                "Your window is gone, and another session used the screen since. Nothing was done. Look again, then pass window_id or a ref."
+            }
+            Some(Lost::ToUser) => {
+                "The user was using the computer, so the window in front may be the user's. Nothing was done. Look again, then pass window_id \
+                 or a ref."
+            }
+            Some(Lost::NeverHad) | None => "",
+        };
+        if !lost.is_empty() {
+            return Err(Error::new(ErrorKind::Stale, lost));
         }
         let anothers = |window| self.session.window() != Some(window) && self.hub.is_anothers(window, self.session);
         if window.is_some_and(anothers) {
@@ -477,6 +606,14 @@ impl<'a> Call<'a> {
             ));
         }
         Ok(())
+    }
+
+    /// The same for keys that name no window. They go to whatever has the keyboard.
+    pub fn keys_are_not_anothers(&self, window: Option<WindowId>) -> Result<()> {
+        if self.lost.get() == Some(Lost::NeverHad) {
+            self.lost.set(Some(Lost::ToUser));
+        }
+        self.not_anothers(window)
     }
 
     /// This session filled the clipboard.
@@ -534,11 +671,7 @@ impl<'a> Call<'a> {
             ),
         })?;
         // Words can hold a condition, so they are for the assistant to read and never count as a yes.
-        let (choice, words) = match &answer {
-            Answer::Choice { choice, text } => (choice.as_str(), text.as_deref().unwrap_or_default().trim()),
-            Answer::Text(text) => ("", text.trim()),
-            Answer::Closed | Answer::TimedOut => ("", ""),
-        };
+        let (choice, words) = answer.parts();
         let yes = choice == strings.allow && words.is_empty();
         let word = |effect: Option<Effect>| effect.map(|effect| format!("{effect:?}").to_lowercase());
         self.hub.log(json!({

@@ -1,0 +1,22 @@
+{
+  "manifest_version": "0.3",
+  "name": "zerzura",
+  "display_name": "Zerzura",
+  "version": "3.3.0",
+  "description": "Lets your assistant work in the apps on your Windows desktop. You turn it on, and you can stop it at any time.",
+  "long_description": "Zerzura gives an assistant the mouse, the keyboard and the screen of your Windows desktop, for apps that have no other way in. This extension connects to the Zerzura that is installed on this computer. **Install Zerzura first**: download `zerzura.exe` and `zerzura.json` from the releases page and double-click the program.\n\nThat is real access, so stay at the screen and watch what it does.",
+  "author": { "name": "ilyasconection", "url": "https://github.com/ilyasconection" },
+  "repository": { "type": "git", "url": "https://github.com/ilyasconection/zerzura.git" },
+  "documentation": "https://github.com/ilyasconection/zerzura#readme",
+  "support": "https://github.com/ilyasconection/zerzura/issues",
+  "icon": "icon.png",
+  "server": {
+    "type": "binary",
+    "entry_point": "server/zerzura.exe",
+    "mcp_config": { "command": "${__dirname}/server/zerzura.exe", "args": ["connect"] }
+  },
+  "tools_generated": true,
+  "keywords": ["windows", "desktop", "automation", "computer-use"],
+  "license": "Apache-2.0",
+  "compatibility": { "platforms": ["win32"] }
+}

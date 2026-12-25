@@ -5,6 +5,7 @@
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 pub mod admin;
+pub mod bridge;
 pub mod cancel;
 pub mod config;
 pub mod consent;
@@ -15,6 +16,7 @@ pub mod files;
 pub mod find;
 pub mod guard;
 pub mod hand;
+pub mod in_use;
 pub mod install;
 pub mod log;
 pub mod mode;
@@ -27,6 +29,7 @@ pub mod secrets;
 pub mod server;
 pub mod session;
 pub mod settle;
+pub mod skills;
 pub mod strings;
 pub mod style;
 pub mod tools;

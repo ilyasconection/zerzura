@@ -16,6 +16,8 @@ pub enum ErrorKind {
     /// The app or element does not offer this.
     Unsupported,
     Timeout,
+    /// The user is using the computer and did not let the assistant use it too.
+    InUse,
     /// The user pressed stop, or the client cancelled the call.
     Stopped,
     /// The arguments make no sense.
@@ -33,6 +35,7 @@ impl ErrorKind {
             Self::Denied => "DENIED",
             Self::Unsupported => "UNSUPPORTED",
             Self::Timeout => "TIMEOUT",
+            Self::InUse => "IN_USE",
             Self::Stopped => "STOPPED",
             Self::Invalid => "INVALID_ARGS",
             Self::Failed => "FAILED",

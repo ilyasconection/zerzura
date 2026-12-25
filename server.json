@@ -1,0 +1,16 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.ilyasconection/zerzura",
+  "title": "Zerzura",
+  "description": "Work in Windows desktop apps with mouse, keyboard and screen. Asks first while you use the PC.",
+  "repository": { "url": "https://github.com/ilyasconection/zerzura", "source": "github" },
+  "version": "3.3.0",
+  "packages": [
+    {
+      "registryType": "mcpb",
+      "identifier": "https://github.com/ilyasconection/zerzura/releases/download/v3.3.0/zerzura.mcpb",
+      "fileSha256": "669e4192345671d4742a504e4e5f4f1f7e0832ad70461d3b41a823551db67b20",
+      "transport": { "type": "stdio" }
+    }
+  ]
+}

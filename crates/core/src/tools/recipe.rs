@@ -444,6 +444,9 @@ impl Place<'_> {
 
     fn perform(&mut self, step: Step) -> Result<Output> {
         let tool = self.call.hub.tool(&step.tool).ok_or_else(|| invalid(format!("Unknown tool {}.", step.tool)))?;
+        if !tool.only_looks {
+            self.call.next_step()?;
+        }
         let writes = matches!(tool.name, "desktop_type" | "desktop_set_value");
         let (mut refs, mut window) = (Vec::new(), None);
         match aim(tool, &step)? {
@@ -466,6 +469,10 @@ impl Place<'_> {
             }
         }
         let (_, ready) = prepared(self.call.hub, &step, &refs, window)?;
+        if !tool.only_looks {
+            // Finding the place can have taken a while.
+            self.call.next_step()?;
+        }
         let mut output = ready.run(self.call)?;
         if let Some(expect) = &step.expect
             && !output.is_error

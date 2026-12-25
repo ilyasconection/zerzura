@@ -3,12 +3,13 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromPoint};
+use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use zerzura_core::platform::*;
 use zerzura_core::{Error, ErrorKind, Result};
 
-use crate::rules::{self, Stroke};
+use crate::rules::{self, LastInput, Stroke};
 use crate::{Desktop, apps, record, refused, screen};
 
 /// Keys that are down, with exactly what was sent for them. The window in front, and its keyboard layout with it,
@@ -19,6 +20,9 @@ pub struct HeldKeys(Mutex<Vec<(Key, Vec<Stroke>)>>);
 /// Marks every event sent from here, so that Zerzura's own windows can leave them out: `GetMessageExtraInfo` returns it.
 /// Looking before sending is not enough, because a question can appear in between.
 pub const SENT_BY_US: usize = 0x5A5A_5552;
+
+/// For everything in this program that sends input.
+static LAST_INPUT: LastInput = LastInput::new();
 
 impl Input for Desktop {
     fn pointer(&self) -> Result<Point> {
@@ -150,6 +154,41 @@ impl Input for Desktop {
         record::typed();
         Ok(())
     }
+
+    fn person_seen(&self) -> Result<Option<Duration>> {
+        look_for_person();
+        Ok(LAST_INPUT.person_ago(now()))
+    }
+}
+
+/// In milliseconds since Windows started.
+fn now() -> u64 {
+    unsafe { GetTickCount64() }
+}
+
+/// Windows only keeps the time of the very last input, whoever gave it.
+fn look_for_person() {
+    let mut last = LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, ..Default::default() };
+    if unsafe { GetLastInputInfo(&mut last) }.as_bool() {
+        LAST_INPUT.look(now(), last.dwTime);
+    }
+}
+
+/// For what another program sent for this one until now.
+pub fn count_as_ours() {
+    LAST_INPUT.sent(now());
+}
+
+/// In older apps Windows chooses an entry with the mouse and puts it back, so that is no person. One that takes long waits
+/// for a dialog, and somebody may be answering it.
+pub fn as_ours<T>(act: impl FnOnce() -> T) -> T {
+    look_for_person();
+    let started = Instant::now();
+    let result = act();
+    if started.elapsed() < Duration::from_secs(1) {
+        count_as_ours();
+    }
+    result
 }
 
 /// A mouse event that does nothing, but makes this program the one that gave the last input. Windows only lets that
@@ -183,7 +222,12 @@ fn release(strokes: &[Stroke]) -> Result<()> {
 }
 
 fn send(events: &[INPUT]) -> Result<()> {
+    // Otherwise nobody would know anymore that a person was there just before.
+    look_for_person();
+    // Before and after, because other programs can hold it up on its way.
+    count_as_ours();
     let sent = unsafe { SendInput(events, size_of::<INPUT>() as i32) } as usize;
+    count_as_ours();
     if sent == events.len() {
         return Ok(());
     }

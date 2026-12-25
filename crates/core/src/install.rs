@@ -718,6 +718,8 @@ impl Work<'_> {
             Some(mode) => self.save_mode(&mut settings, mode)?,
             None => self.write_settings(&settings)?,
         }
+        // While the user was asked, a client may have started `connect` again, and a program that runs cannot be replaced.
+        self.stop(|_| true)?;
         self.rename(&setup.new_program(), &setup.program())?;
         self.set_task(false)?;
         drop(ports);
@@ -1161,6 +1163,8 @@ pub(crate) mod tests {
         /// Answers for the user, and how often they were asked.
         pub(crate) picks: VecDeque<Option<usize>>,
         pub(crate) picked: Vec<Pick>,
+        /// A client starts `connect` again while the user is asked.
+        has_client: bool,
         port_taken: bool,
         port_held: Rc<Cell<bool>>,
         /// The program that watches over the server waits before it starts it again.
@@ -1648,6 +1652,9 @@ pub(crate) mod tests {
             self.change(|inside| {
                 inside.asked_in_the_open |= answered || !inside.held || !inside.port_held.get();
                 inside.picked.push(pick.clone());
+                if inside.has_client {
+                    inside.run(&[&setup().program().display().to_string(), "connect"]);
+                }
                 inside.picks.pop_front().flatten()
             })
         }
@@ -1871,6 +1878,30 @@ pub(crate) mod tests {
             install(&fake, &setup(), &wishes).unwrap();
             assert_eq!(fake.change(|inside| inside.settings().get("source").and_then(Value::as_str).map(str::to_owned)).as_deref(), source);
         }
+    }
+
+    #[test]
+    fn a_client_that_starts_it_does_not_keep_the_old_version() {
+        let fake = Fake::with_program("safe");
+        let program = setup().program().display().to_string();
+        fake.change(|inside| {
+            inside.run(&[&program, "connect"]);
+            inside.apps.insert("Zerzura".into(), "3.2.0".into());
+            (inside.has_client, inside.picks) = (true, [Some(1)].into());
+        });
+        fake.install().unwrap();
+        fake.assert_clean("with a client");
+        assert!(!fake.change(|inside| inside.has(&program, "connect")), "it would still be the old one");
+    }
+
+    #[test]
+    fn a_new_mode_leaves_clients_connected() {
+        let fake = Fake::with_program("bypass");
+        let program = setup().program().display().to_string();
+        fake.change(|inside| inside.run(&[&program, "connect"]));
+        switch_mode(&fake, &setup(), Mode::Safe).unwrap();
+        assert_eq!(fake.mode().as_deref(), Some("safe"));
+        assert!(fake.change(|inside| inside.has(&program, "connect")));
     }
 
     #[test]

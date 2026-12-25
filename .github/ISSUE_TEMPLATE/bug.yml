@@ -1,0 +1,47 @@
+name: Something does not work
+description: Tell what happened, so that it can be found and repaired
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Do not post your token, passwords, or pictures with private data. For a security problem, use the Security tab instead.
+  - type: input
+    id: version
+    attributes:
+      label: Version of Zerzura
+      description: "Run zerzura --version"
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Version of Windows
+      placeholder: Windows 11 24H2
+    validations:
+      required: true
+  - type: input
+    id: client
+    attributes:
+      label: MCP client and model
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Mode
+      options: [Safe, Bypass, Bypass with administrator rights]
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: What did you do, and in which app or website?
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: What happened, and what did you expect?
+      description: The exact answer of the tool helps most
+    validations:
+      required: true

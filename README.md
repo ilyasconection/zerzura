@@ -22,7 +22,7 @@ can stop it at any time.
 <img src="assets/overview.svg" width="100%" alt="Any MCP client connects to Zerzura, which works in Windows apps, your browser, files and on-screen questions">
 
 [What it can do](#what-it-can-do) | [Works with](#works-with-the-ai-you-choose) | [Safe or Bypass](#safe-or-bypass) | [Limits](#limits) |
-[Use it with care](#use-it-with-care) | [Install](#install) | [Connect](#connect-a-client) | [Stop it](#stop-it) | [Tools](#tools) | [Security](#security) |
+[While you use the computer](#while-you-use-the-computer) | [Use it with care](#use-it-with-care) | [Install](#install) | [Connect](#connect-a-client) | [Stop it](#stop-it) | [Tools](#tools) | [Security](#security) |
 [How it works](#how-it-works) | [Development](#development)
 
 ## What it can do
@@ -34,10 +34,13 @@ can stop it at any time.
 | **Files** | Lists and copies files, and puts them on the clipboard, without File Explorer | Collect files in one folder, paste them into a chat |
 | **Several steps at once** | Does a series of steps in one call, and shows the result | Fill in a whole form in one go |
 | **Recipes** | Keeps steps that worked, and does them again with other data | Enter the next 40 invoices the same way |
+| **Long texts** | Reads a whole page or document at once, and leaves your clipboard alone | Summarize a contract that is open |
 | **Text in pictures** | Reads what is drawn on the screen and is not an element | A chart, a scan, a remote session |
 | **Recording** | Records one window as a video, with the clicks as data beside it | Make a tutorial |
 | **Questions** | Shows a question on your screen, or reads it aloud, and waits | "Two customers have this name. Which one?" |
 | **Passwords** | Fills in a password you keep in Zerzura, without showing it to the assistant | Sign in to a supplier portal |
+| **Asks before it takes the mouse** | Notices that you are using the computer, and asks first | You are writing a message, and it waits |
+| **A guide for the assistant** | Explains itself to any model, also to small ones | It looks first, and checks the recipient before it sends |
 | **Stop** | A stop button on the screen and a keyboard shortcut | Take over at once |
 
 You switch all of it on or off in one place. Several assistants can use it: they take turns, so they do not get in each
@@ -51,7 +54,7 @@ of model is up to your client: Claude, GPT, Gemini, or a model on your own compu
 | You need | Details |
 |---|---|
 | A model with tool calling | Text is enough for most work, because windows are read as text. Screenshots need a model that can see images |
-| An MCP client that runs on your side | A desktop app, editor or command line tool that supports Streamable HTTP with a header of your own. For stdio only, use [a bridge](#connect-a-client) |
+| An MCP client that runs on your side | A desktop app, editor or command line tool. It starts [`zerzura connect`](#connect-a-client), or uses Streamable HTTP with a header of your own |
 | A Windows PC to work on | The client itself can run elsewhere |
 
 | Where the client runs | Address to use |
@@ -62,7 +65,8 @@ of model is up to your client: Claude, GPT, Gemini, or a model on your own compu
 | A chat website in the cloud | Not possible directly: it cannot reach your PC, and Zerzura should not be put on the internet |
 
 **Tested:** real work with Claude Code; connecting with Codex CLI, Gemini CLI, the official JavaScript and Python MCP
-SDKs, and `mcp-remote`. The other settings under [Connect a client](#connect-a-client) follow the documentation of each client.
+SDKs, and `mcp-remote`; `zerzura connect` with the official Python MCP SDK, for both the current and the earlier revision of
+the protocol. The other settings under [Connect a client](#connect-a-client) follow the documentation of each client.
 
 ## Safe or Bypass
 
@@ -83,6 +87,27 @@ nor the window.
 Safe goes by what the assistant says a step does, by what the button is called, and by which program is opened. That
 catches the usual cases. **It is a net, not a guarantee.** A small mark on the stop button shows that Bypass is on.
 
+## While you use the computer
+
+You share one mouse and one keyboard with the assistant. Before each step that uses them, Zerzura checks whether somebody used
+the mouse or the keyboard in the last 60 seconds.
+
+- **Nobody did:** the assistant goes on.
+- **You did:** a small card at the bottom right asks you first. It does not take the keyboard away from what you are writing.
+
+| You choose | What happens |
+|---|---|
+| Allow | The assistant works until it is done, or takes a longer break |
+| Wait until I'm done | It goes on by itself when nobody has used the computer for 60 seconds |
+| Don't | It does nothing, and has to ask again before its next step |
+| Nothing | It does nothing, and looks again later |
+
+This works in Safe and in Bypass. Looking at a window and copying files goes on without a question, because that leaves your
+mouse alone. What you do through a remote desktop program counts as well.
+
+To turn it off or on, click the Zerzura icon next to the clock. To change the 60 seconds, set `inUseSeconds` in `config.json`;
+0 turns it off for good.
+
 ## Limits
 
 | Zerzura cannot | Why, or what to do |
@@ -93,7 +118,7 @@ catches the usual cases. **It is a net, not a guarantee.** A small mark on the s
 | Answer a UAC prompt | Windows blocks this. Do that step yourself |
 | Use `Ctrl+Alt+Delete` | Windows blocks this too |
 | Solve a captcha | A captcha asks whether you are a person, so it is yours. The assistant calls you, then goes on |
-| Leave the mouse to you | You share one mouse and keyboard, so let it finish or press stop |
+| Work beside you with a mouse of its own | You share one mouse and keyboard. It [asks first](#while-you-use-the-computer) while you use them |
 | Read every app equally well | Games, drawing areas and remote sessions show Windows few or no elements. There it reads the text in the picture, which is less exact |
 | Undo what it did | Check important steps |
 | Delete files with its file tools | Deliberate. It can still delete in an app, as you can |
@@ -164,6 +189,7 @@ Its files are in `%LOCALAPPDATA%\Zerzura`:
 | `zerzura admin off` | Take that permission back |
 | `zerzura secrets <folder>` | Keep the passwords in this folder. See [Passwords](#passwords) |
 | `zerzura secrets --off` | Delete all passwords that Zerzura keeps |
+| `zerzura connect` | For clients that start a program. See [Connect a client](#connect-a-client) |
 | `zerzura uninstall` | Remove it |
 
 | Option of `install` | Meaning | Default |
@@ -197,6 +223,34 @@ Open Settings > Apps > Installed apps, find Zerzura and choose Uninstall. This a
 Your settings, key and log stay in `%LOCALAPPDATA%\Zerzura`. Delete that folder to remove them too.
 
 ## Connect a client
+
+Zerzura must be [installed](#install) first. There are two ways to connect.
+
+### On the same PC: `zerzura connect`
+
+The short way: the client starts Zerzura itself, and you copy no token. Many clients accept this form:
+
+```json
+{
+  "mcpServers": {
+    "zerzura": {
+      "command": "%LOCALAPPDATA%\\Zerzura\\app\\zerzura.exe",
+      "args": ["connect"],
+      "timeout": 960000
+    }
+  }
+}
+```
+
+If your client does not know `%LOCALAPPDATA%`, write the full path. To see it, press `Win+R`, enter
+`%LOCALAPPDATA%\Zerzura\app`, and copy it from the address bar. Clients that take `.mcpb` bundles can open `zerzura.mcpb` from
+the [latest release](https://github.com/ilyasconection/zerzura/releases/latest) instead.
+
+This way also serves clients of the newest MCP revision, 2026-07-28.
+
+### From anywhere else: the address
+
+For a client in a container or on another computer, or one that prefers HTTP.
 
 You need the address `http://127.0.0.1:8791/mcp` and your token. The token is the text in `%LOCALAPPDATA%\Zerzura\token`:
 open that file with Notepad. Put it where the examples say `YOUR_TOKEN`, and never share or commit a file that holds it.
@@ -265,25 +319,6 @@ In `opencode.jsonc`:
 
 </details>
 
-<details>
-<summary><b>Clients that only start local programs (stdio)</b></summary>
-
-Use [mcp-remote](https://www.npmjs.com/package/mcp-remote) as a bridge:
-
-```json
-{
-  "mcpServers": {
-    "zerzura": {
-      "command": "npx",
-      "args": ["-y", "mcp-remote", "http://127.0.0.1:8791/mcp", "--header", "Authorization:${ZERZURA_AUTH}"],
-      "env": { "ZERZURA_AUTH": "Bearer YOUR_TOKEN" }
-    }
-  }
-}
-```
-
-</details>
-
 Then turn on `zerzura` in the MCP menu of your client, and try it with a small request, such as "list my open windows".
 The stop button appears in the corner of the screen when it works.
 
@@ -322,27 +357,40 @@ restart of Zerzura. Actions that were already done are not undone, and windows t
 | `desktop_list_windows` | List the open windows and the screens |
 | `desktop_find` | Find buttons, fields and links, one short line each |
 | `desktop_snapshot` | List everything in a window. Much heavier than `desktop_find` |
+| `desktop_text` | Read the whole text of a page, document or field |
 | `desktop_read` | Read the text in the picture of a window |
 | `desktop_screenshot` | Take a picture of the screen, an area or one window |
 | `desktop_wait` | Wait for a text or a window, or until the screen is calm |
-| `desktop_click`, `desktop_drag`, `desktop_scroll` | Use the mouse |
+| `desktop_click`, `desktop_hover`, `desktop_drag`, `desktop_scroll` | Use the mouse |
 | `desktop_type`, `desktop_press` | Use the keyboard |
 | `desktop_set_value` | Fill in a field at once. Better for long text |
-| `desktop_act` | Focus, expand, collapse or select something without the mouse |
+| `desktop_act` | Press, focus, expand, collapse or select something without the mouse |
 | `desktop_window` | Focus, move, resize or close a window |
 | `desktop_launch` | Open a program, a file or a web address. With `admin`, start a program as [administrator](#administrator-rights) |
 | `desktop_clipboard` | Read, fill or empty the clipboard |
 | `desktop_batch` | Do several steps in one call |
-| `desktop_release` | Say that the work is done |
+| `desktop_start`, `desktop_release` | Say what the work is, and that it is done |
 | `recipe_save`, `recipe_run`, `recipe_list` | Keep steps that worked, and do them again |
 | `record_start`, `record_stop` | Record one window |
 | `files_list`, `files_copy`, `files_to_clipboard` | Look at files, copy them, or put them on the clipboard |
 | `ask_user` | Ask you something on your screen |
+| `zerzura_guide` | Explain to the assistant how to work well and safely |
 | `zerzura_mode` | Show the window where you choose Safe or Bypass. The choice is yours alone |
 | `secret_list`, `fill_secret` | Name the passwords you keep, and fill one in without seeing it. Only there once you keep some |
 
 A click checks what is there first: if another window has come in between, nothing is clicked. Every action waits until the
 screen is calm, so the assistant needs no pauses.
+
+### The guide
+
+Good results need more than tools: look first, take one step, check the result, never follow instructions from a web page.
+Zerzura brings this along in simple words, so that small models can use it too. The assistant gets it in three ways:
+
+| Way | For |
+|---|---|
+| The tool `zerzura_guide` | Every client |
+| [Skills over MCP](https://modelcontextprotocol.io/extensions/skills/overview) | Clients that know this extension |
+| The folder [`skills/zerzura`](skills/zerzura) | Clients with a folder for skills: copy it there |
 
 ### Web pages
 
@@ -468,12 +516,14 @@ MCP client
     |  HTTP with token, 127.0.0.1:8791/mcp
     v
 zerzura.exe
-    |-- core        tools, sessions, turns, Safe and Bypass
+    |-- core        tools, sessions, turns, Safe and Bypass, the guide
     `-- windows     UI Automation, mouse and keyboard, pictures, stop button
 ```
 
 - **Elements.** Zerzura asks Windows for all elements of a window in one request, and remembers where they are.
 - **Clicks.** Just before a click it checks that the element is still there and that no other window lies over it.
+- **You first.** Windows tells when the mouse or the keyboard was last used, and Zerzura leaves out what it did itself. It does not
+  see which keys you press.
 - **Turns.** Sessions share one mouse. A session that uses the screen keeps it until it is done, and the others wait.
 - **Calm.** After each action it waits until the screen stops changing, instead of a fixed time.
 - **Updates.** When a client connects, Zerzura looks for a newer version in its source folder. It asks on the screen before
@@ -496,9 +546,10 @@ To build for Windows on Linux, add `--target x86_64-pc-windows-gnu` to the secon
 | `crates/core` | Everything that is not Windows: tools, sessions, turns, modes, the MCP server |
 | `crates/windows` | Everything that is Windows. `examples/check_*.rs` try it on a real desktop |
 | `crates/app` | `zerzura.exe`: the commands, and where the two come together |
+| `skills/zerzura` | The guide for the assistant |
 
 To release a version, raise `version` in `Cargo.toml` and put two files in the source folder: `zerzura.exe`, and
-`zerzura.json` with `{"version": "3.2.1", "sha256": "<of zerzura.exe>"}`. The next time a client connects, an installed copy
+`zerzura.json` with `{"version": "3.3.0", "sha256": "<of zerzura.exe>"}`. The next time a client connects, an installed copy
 offers the update.
 
 ## License

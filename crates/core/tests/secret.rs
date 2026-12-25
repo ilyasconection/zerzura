@@ -673,6 +673,7 @@ fn looks(home: &Home) -> Vec<(&'static str, Value)> {
         ("desktop_wait", json!({ "title": "Browser", "timeout_ms": 50 })),
         ("desktop_read", json!({ "window_id": 2 })),
         ("desktop_read", json!({ "window_id": 2, "text": "so" })),
+        ("desktop_text", json!({ "window_id": 2 })),
         ("desktop_clipboard", json!({ "action": "get" })),
         ("desktop_window", json!({ "window_id": 2, "action": "focus" })),
         ("desktop_batch", json!({ "steps": batch })),
@@ -775,12 +776,15 @@ fn a_filled_field_tells_nothing_of_what_is_left_in_it() {
     home.setup.done(&home.session, "desktop_click", json!({ "ref_id": find("User") }));
     home.setup.done(&home.session, "desktop_press", json!({ "window_id": 1, "combo": "tab" }));
 
-    // The user takes a letter away.
+    // The user takes a letter away. The app also tells the text of the whole page, and that of the field.
+    home.change(|d| d.texts = [PAGE, FIELD].map(|id| (id, format!("Password {}", &VALUE[..VALUE.len() - 1]))).into());
     home.change(|d| d.elements.iter_mut().find(|(_, e)| e.id == FIELD).unwrap().1.value = VALUE[..VALUE.len() - 1].into());
     for (tool, args) in [
         ("desktop_find", json!({ "window_id": 2, "everything": true })),
         ("desktop_snapshot", json!({ "window_id": 2 })),
         ("desktop_find", json!({ "root": find("Password") })),
+        ("desktop_text", json!({ "window_id": 2 })),
+        ("desktop_text", json!({ "ref_id": find("Password") })),
     ] {
         let told = home.setup.done(&home.session, tool, args.clone()).text;
         assert!(told.contains("[secret]") && !told.contains("Tr0"), "{tool} {args}: {told}");
@@ -834,7 +838,9 @@ fn nothing_but_the_page_can_be_used_until_the_form_is_gone() {
         home.change(|d| d.events.clear());
         let called = home.setup.call(&home.session, tool, args.clone());
         assert!(called.is_error && called.text.contains("only its page can be used"), "{tool} {args}: {}", called.text);
-        let done = |event: &Event| matches!(event, Event::Key(..) | Event::Character(_) | Event::Mouse(..) | Event::Act(..));
+        let done = |event: &Event| {
+            matches!(event, Event::Key(..) | Event::Character(_) | Event::Mouse(..) | Event::Act(..) | Event::PressElement(_))
+        };
         assert!(!home.setup.desktop.events().iter().any(done), "{tool} {args}: {:?}", home.setup.desktop.events());
     };
     // An address in two parts, or all at once and then Enter.
@@ -853,6 +859,11 @@ fn nothing_but_the_page_can_be_used_until_the_form_is_gone() {
     is_refused("desktop_click", json!({ "ref_id": find("Browser menu") }));
     is_refused("desktop_click", json!({ "x": 870, "y": 40 }));
     is_refused("desktop_act", json!({ "ref_id": find("Browser menu"), "action": "expand" }));
+    is_refused("desktop_act", json!({ "ref_id": find("Browser menu"), "action": "press" }));
+    is_refused("desktop_hover", json!({ "ref_id": find("Browser menu") }));
+    // With a key held, a link opens in another tab.
+    is_refused("desktop_click", json!({ "ref_id": find("Go on"), "hold": "ctrl" }));
+    is_refused("desktop_click", json!({ "x": 570, "y": 140, "window_id": 2, "hold": "shift" }));
     is_refused("desktop_drag", json!({ "from": { "ref_id": find("User") }, "to": { "ref_id": find("Go on") } }));
 
     home.setup.done(&home.session, "desktop_press", json!({ "window_id": 1, "combo": "ctrl+l" }));
@@ -961,6 +972,10 @@ fn in_a_menu(home: &Home, steps: &[&str]) {
     more.states.expanded = Some(false);
     home.setup.add(2, more);
     home.setup.add(2, element(51, Role::MenuItem, "Copy", rect(520, 190, 100, 20)));
+    home.setup.add(2, element(52, Role::MenuItem, "Print", rect(740, 5, 30, 20)));
+    let mut next = element(53, Role::MenuItem, "More tools", rect(780, 5, 30, 20));
+    next.states.expanded = Some(false);
+    home.setup.add(2, next);
     home.focus(22);
     for step in steps {
         match *step {
@@ -973,6 +988,11 @@ fn in_a_menu(home: &Home, steps: &[&str]) {
                 home.focus(22);
                 continue;
             }
+            "press Print" | "press Copy" | "press Remember me" => {
+                let id = home.setup.find(&home.session, 2, step.trim_start_matches("press "));
+                home.setup.done(&home.session, "desktop_act", json!({ "ref_id": id, "action": "press" }))
+            }
+            "rest on more" => home.setup.done(&home.session, "desktop_hover", json!({ "x": 790, "y": 15, "window_id": 2 })),
             "more is open" => {
                 let open = |e: &mut Element| e.states.expanded = Some(true);
                 home.change(|d| d.elements.iter_mut().filter(|(_, e)| e.id.0 == 50).for_each(|(_, e)| open(e)));
@@ -992,7 +1012,12 @@ fn in_a_menu(home: &Home, steps: &[&str]) {
 
 #[test]
 fn a_menu_that_does_not_tell_is_open_until_it_surely_is_not() {
-    let open: [&[&str]; 14] = [
+    let open: [&[&str]; 18] = [
+        // A menu stays when something else is pressed without the mouse, also when that calls itself an entry.
+        &["right", "press Remember me", "n"],
+        &["right", "press Copy", "n"],
+        // Resting on an entry opens the next one.
+        &["right", "rest on more", "escape", "n"],
         &["to more", "up", "to the page", "n"],
         &["right", "into it", "to more", "down", "escape", "to the page", "n"],
         &["to more", "space", "to the page", "n"],
@@ -1005,6 +1030,7 @@ fn a_menu_that_does_not_tell_is_open_until_it_surely_is_not() {
         &["more", "n"],
         &["alt+f", "down", "space"],
         &["shift+f10", "into it", "escape", "n"],
+        &["right", "shift+f10", "escape", "n"],
         // A page can claim that its own menu has the focus.
         &["right", "menu of the page", "n"],
         &["left", "right", "left", "more", "text"],
@@ -1014,7 +1040,9 @@ fn a_menu_that_does_not_tell_is_open_until_it_surely_is_not() {
         in_a_menu(&home, steps);
         assert!(home.refused(home.args("password", "Password")).contains("a script was run"), "{steps:?}");
     }
-    let closed: [&[&str]; 8] = [
+    let closed: [&[&str]; 10] = [
+        &["right", "press Print", "n"],
+        &["right", "rest on more", "escape", "escape", "n"],
         &["right", "right", "escape", "n"],
         &["more", "more is open", "more", "text"],
         &["n", "enter", "text"],

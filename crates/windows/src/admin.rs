@@ -37,7 +37,7 @@ use zerzura_core::{Error, ErrorKind, Result};
 
 use crate::files::known_folder;
 use crate::install::{Computer, Descriptor, Ending, First, Kept, Lock, UserSeal};
-use crate::{Desktop, apps, refused, rules};
+use crate::{Desktop, apps, input, refused, rules};
 
 /// How long to wait for the taskbar. Right after the user signed in, it is not there yet.
 const FOR_THE_SHELL: Duration = Duration::from_secs(60);
@@ -201,7 +201,8 @@ fn become_usual(patience: Duration, gives_up: impl Fn() -> bool) -> Result<bool>
         match of_the_shell() {
             Err(_) if Instant::now() < end && !gives_up() => thread::sleep(LOOK_AGAIN),
             done => break done.map_err(|e| {
-                let text = "Zerzura could not find out what the usual rights are of the user who is signed in. Nothing was done. Start it \
+                let text = "Zerzura could not find out what the usual rights are of the user who is signed in. Nothing was done. It needs \
+                            the desktop of Windows with its taskbar, started by the same user. Wait until that is there, or start Zerzura \
                             without administrator rights.";
                 refused(text, e)
             })?,
@@ -500,6 +501,7 @@ with_rights!(as_administrator Input {
     fn wheel(vertical: i32, horizontal: i32) -> Result<()>;
     fn key(key: Key, press: Press) -> Result<()>;
     fn character(character: char) -> Result<()>;
+    fn person_seen() -> Result<Option<Duration>>;
 });
 
 with_rights!(as_administrator Elements {
@@ -507,6 +509,8 @@ with_rights!(as_administrator Elements {
     fn is_at(element: ElementId, at: Point) -> Result<bool>;
     fn locate(element: ElementId) -> Result<Rect>;
     fn act(element: ElementId, action: &ElementAction) -> Result<()>;
+    fn press(element: ElementId) -> Result<bool>;
+    fn text(root: Root, most: usize) -> Result<Option<Writing>>;
     fn focused() -> Result<Option<Element>>;
     fn path(element: ElementId) -> Result<Vec<Element>>;
     fn path_at(at: Point) -> Result<Vec<Element>>;
@@ -553,7 +557,10 @@ impl Apps for AsAdministrator {
     /// What a program starts has the same rights, so this is left to one that has only the usual ones.
     fn launch(&self, launch: &Launch) -> Result<Option<u32>> {
         apps::bring_forward();
-        ask_helper(launch)
+        let started = ask_helper(launch);
+        // To bring the new window to the front, the helper sends an input as well.
+        input::count_as_ours();
+        started
     }
 }
 

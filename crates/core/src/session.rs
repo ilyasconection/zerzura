@@ -12,12 +12,13 @@ use serde_json::{Value, json};
 
 use crate::config::Config;
 use crate::guard::Guard;
+use crate::in_use::{Permission, Person};
 use crate::log::Log;
 use crate::platform::{Element, ElementId, Elements, Platform, WindowId};
 use crate::presence::{Answer, Light, Presence, Question};
 use crate::record::Films;
 use crate::secrets::{self, Secrets};
-use crate::strings::Strings;
+use crate::strings::{self, Strings};
 use crate::tools::{Access, Call, Group, Output, Part, Tool};
 use crate::turn::Turns;
 use crate::update::Updates;
@@ -103,12 +104,35 @@ pub struct Session {
     window: Mutex<Option<WindowId>>,
     /// It put something on the clipboard and may still need it.
     copied: AtomicBool,
+    pub(crate) permission: Mutex<Permission>,
+    /// What the client calls itself.
+    client: OnceLock<String>,
 }
 
 impl Session {
     pub(crate) fn new(id: String, stopped: bool) -> Arc<Self> {
         let activity = Mutex::new(Activity { stopped, running: Vec::new(), used: Instant::now() });
-        Arc::new(Self { id, activity, refs: Mutex::default(), window: Mutex::default(), copied: AtomicBool::new(false) })
+        Arc::new(Self {
+            id,
+            activity,
+            refs: Mutex::default(),
+            window: Mutex::default(),
+            copied: AtomicBool::new(false),
+            permission: Mutex::default(),
+            client: OnceLock::new(),
+        })
+    }
+
+    /// Keeps what the client says about itself when it connects.
+    pub(crate) fn introduce(&self, about: &Value) {
+        let mut names = ["title", "name"].iter().filter_map(|field| about[field].as_str());
+        if let Some(name) = names.find(|name| !strings::plain(name).trim().is_empty()) {
+            let _ = self.client.set(name.to_owned());
+        }
+    }
+
+    pub(crate) fn client(&self) -> Option<&str> {
+        self.client.get().map(String::as_str)
     }
 
     /// Enough to tell sessions apart in the log.
@@ -174,6 +198,7 @@ pub struct Hub {
     pub(crate) presence: Arc<dyn Presence>,
     pub(crate) light: Light,
     pub(crate) turns: Turns,
+    pub(crate) person: Person,
     groups: Vec<Group>,
     pub(crate) log: Arc<Log>,
     pub(crate) films: Films,
@@ -229,6 +254,7 @@ impl Hub {
                 light: Light::new(presence.clone(), config.hold),
                 log: Arc::new(Log::new(config.log_file.clone())),
                 films: Films::default(),
+                person: Person::new(&config),
                 secrets: Secrets::new(config.settings.clone()),
                 config,
                 platform: Arc::new(Guard::new(platform).known_in(filled)),
@@ -385,12 +411,23 @@ impl Hub {
 
     /// Asks the user. Fails when another question is still open.
     pub fn ask(&self, question: &Question, cancel: &Cancel) -> Result<Answer> {
+        let before = self.person.last_seen(&*self.platform).ok().flatten();
+        let open = || Err(Error::new(ErrorKind::Failed, "Another question is still waiting for an answer."));
+        let answer = self.ask_if_free(question, cancel).unwrap_or_else(open)?;
+        if answer != Answer::TimedOut {
+            self.person.answered(before);
+        }
+        Ok(answer)
+    }
+
+    /// `None` when another question is still open. What the user does meanwhile counts as using the computer.
+    pub(crate) fn ask_if_free(&self, question: &Question, cancel: &Cancel) -> Option<Result<Answer>> {
         if self.question_open.swap(true, Ordering::AcqRel) {
-            return Err(Error::new(ErrorKind::Failed, "Another question is still waiting for an answer."));
+            return None;
         }
         let _only = OnlyQuestion(&self.question_open);
         let _waiting = self.light.ask();
-        self.presence.ask(question, cancel)
+        Some(self.presence.ask(question, cancel))
     }
 
     /// Registers a call. From here on the user's stop and the client's cancel reach it.
@@ -477,12 +514,14 @@ impl Hub {
         if access == Access::Free {
             return step.run(&call);
         }
+        if !self.light.is_held_by(&session.id) {
+            lock(&session.permission).lapse();
+        }
         let _busy = self.light.work(&session.id, cancel)?;
         if access == Access::Look {
             return step.run(&call);
         }
-        let turn = self.turns.take(&session.id, cancel)?;
-        call.begin_turn(turn.follows_another())?;
+        call.take_turn()?;
         let result = step.run(&call);
         call.end_turn();
         result

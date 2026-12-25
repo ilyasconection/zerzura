@@ -19,19 +19,29 @@ use tokio::runtime::Runtime;
 
 use crate::session::{Hub, Session};
 use crate::tools::{Output, Part};
-use crate::{Cancel, Error, ErrorKind, Result, admin};
+use crate::{Cancel, Error, ErrorKind, Result, admin, skills};
 
-const PATH: &str = "/mcp";
-const SESSION: &str = "mcp-session-id";
-const MOST_BYTES: usize = 5_000_000;
+pub(crate) const PATH: &str = "/mcp";
+pub(crate) const SESSION: &str = "mcp-session-id";
+/// With every answer to a session that the user stopped, so that [`crate::bridge`] never opens another one instead.
+pub(crate) const STOPPED: &str = "zerzura-stopped";
+const VERSION: &str = "mcp-protocol-version";
+pub(crate) const MOST_BYTES: usize = 5_000_000;
 
 /// Newest last. A client that asks for another one gets the newest.
-const PROTOCOLS: [&str; 4] = ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
+pub(crate) const PROTOCOLS: [&str; 4] = ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
+/// This one has no sessions. The stop button, the turns and the refs depend on knowing which assistant calls, so here it
+/// is only told which older ones there are. Through [`crate::bridge`], where one process is one assistant, it works.
+pub(crate) const WITHOUT_SESSIONS: &str = "2026-07-28";
+/// Where a request of that revision says which one it is.
+pub(crate) const STATED_VERSION: &str = "io.modelcontextprotocol/protocolVersion";
 
-const PARSE_ERROR: i32 = -32700;
-const INVALID_REQUEST: i32 = -32600;
-const UNKNOWN_METHOD: i32 = -32601;
+pub(crate) const PARSE_ERROR: i32 = -32700;
+pub(crate) const INVALID_REQUEST: i32 = -32600;
+pub(crate) const UNKNOWN_METHOD: i32 = -32601;
 const UNKNOWN_SESSION: i32 = -32001;
+const HEADER_MISMATCH: i32 = -32020;
+pub(crate) const UNSUPPORTED_VERSION: i32 = -32022;
 const FAILED: i32 = -32000;
 
 const BEFORE_ADVICE: &str = "You operate the user's desktop with the real mouse and keyboard, on the screen the user is looking at.";
@@ -149,6 +159,7 @@ async fn answer(hub: &Arc<Hub>, request: Request<Incoming>, from: SocketAddr) ->
         return reply(StatusCode::UNAUTHORIZED, Some(json!({ "error": "Wrong or missing access token." })));
     }
     let session = hub.session(text(SESSION));
+    let version = text(VERSION).to_owned();
     match *request.method() {
         Method::POST => {}
         Method::DELETE => {
@@ -198,7 +209,7 @@ async fn answer(hub: &Arc<Hub>, request: Request<Incoming>, from: SocketAddr) ->
         session
     };
     let Some(session) = session else {
-        return problem(StatusCode::NOT_FOUND, id, UNKNOWN_SESSION, "Unknown session.");
+        return without_session(&version, &message);
     };
 
     let mut answer = match id {
@@ -216,7 +227,61 @@ async fn answer(hub: &Arc<Hub>, request: Request<Incoming>, from: SocketAddr) ->
     if let Ok(id) = HeaderValue::from_str(&session.id) {
         answer.headers_mut().insert(SESSION, id);
     }
+    if session.is_stopped() {
+        answer.headers_mut().insert(STOPPED, HeaderValue::from_static("1"));
+    }
     answer
+}
+
+/// What a client can read from this. One that also knows older revisions goes on with `initialize`: either because the
+/// list has only those, or, when it tries one of them in the same way, because the next error is none of the new ones.
+pub(crate) fn unsupported(version: &str, supported: &[&str]) -> Value {
+    let message = format!("Unsupported protocol version {version}. Supported: {}.", supported.join(", "));
+    json!({ "code": UNSUPPORTED_VERSION, "message": message, "data": { "supported": supported, "requested": version } })
+}
+
+fn without_session(header: &str, message: &Value) -> Answer {
+    let id = message.get("id");
+    let refused = |error: Value| {
+        let mut body = json!({ "jsonrpc": "2.0", "error": error });
+        if let Some(id) = id {
+            body["id"] = id.clone();
+        }
+        reply(StatusCode::BAD_REQUEST, Some(body))
+    };
+    let stated = message["params"]["_meta"][STATED_VERSION].as_str();
+    if let Some(stated) = stated.filter(|stated| !header.is_empty() && *stated != header) {
+        let message = format!("The header MCP-Protocol-Version says {header:?}, and the request says {stated:?}.");
+        return refused(json!({ "code": HEADER_MISMATCH, "message": message }));
+    }
+    // Only the revision without sessions has this one.
+    let is_discover = message["method"] == "server/discover";
+    let version = stated.or(Some(header).filter(|header| !header.is_empty())).or(is_discover.then_some(WITHOUT_SESSIONS));
+    match version {
+        Some(version) if !PROTOCOLS.contains(&version) => {
+            let supported: Vec<&str> = PROTOCOLS.into_iter().rev().collect();
+            refused(unsupported(version, &supported))
+        }
+        Some(version) if stated.is_some() || is_discover => {
+            refused(json!({ "code": INVALID_REQUEST, "message": format!("Revision {version} begins with initialize.") }))
+        }
+        _ => problem(StatusCode::NOT_FOUND, id, UNKNOWN_SESSION, "Unknown session."),
+    }
+}
+
+/// What a client is told first, with what the groups of tools want the assistant to know.
+pub(crate) fn introduction<'a>(advice: impl Iterator<Item = &'a str>) -> Value {
+    let instructions: Vec<&str> = [BEFORE_ADVICE].into_iter().chain(advice).chain([AFTER_ADVICE]).collect();
+    json!({
+        "capabilities": { "tools": {}, "resources": {}, "extensions": { skills::EXTENSION: {} } },
+        "serverInfo": { "name": "zerzura", "title": "Zerzura", "version": env!("CARGO_PKG_VERSION"), "icons": *ICONS },
+        "instructions": instructions.join("\n"),
+    })
+}
+
+/// The revision to go on with when a client asks for this one.
+pub(crate) fn agreed(asked: &Value) -> &'static str {
+    PROTOCOLS.into_iter().find(|known| asked == known).unwrap_or(PROTOCOLS[PROTOCOLS.len() - 1])
 }
 
 async fn result(
@@ -228,15 +293,10 @@ async fn result(
 ) -> std::result::Result<Value, (i32, String)> {
     match method {
         "initialize" => {
-            let asked = params["protocolVersion"].as_str().unwrap_or_default();
-            let protocol = PROTOCOLS.iter().find(|known| **known == asked).unwrap_or(&PROTOCOLS[PROTOCOLS.len() - 1]);
-            let instructions: Vec<&str> = [BEFORE_ADVICE].into_iter().chain(hub.advice()).chain([AFTER_ADVICE]).collect();
-            Ok(json!({
-                "protocolVersion": protocol,
-                "capabilities": { "tools": {} },
-                "serverInfo": { "name": "zerzura", "title": "Zerzura", "version": env!("CARGO_PKG_VERSION"), "icons": *ICONS },
-                "instructions": instructions.join("\n"),
-            }))
+            session.introduce(&params["clientInfo"]);
+            let mut introduction = introduction(hub.advice());
+            introduction["protocolVersion"] = agreed(&params["protocolVersion"]).into();
+            Ok(introduction)
         }
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({ "tools": hub.tools().map(|tool| tool.definition()).collect::<Vec<_>>() })),
@@ -244,7 +304,7 @@ async fn result(
             let name = params["name"].as_str().unwrap_or_default();
             Ok(written(call(hub, session, id, name, params["arguments"].clone()).await))
         }
-        _ => Err((UNKNOWN_METHOD, format!("Unknown method {method}."))),
+        _ => skills::answer(method, params).unwrap_or_else(|| Err((UNKNOWN_METHOD, format!("Unknown method {method}.")))),
     }
 }
 

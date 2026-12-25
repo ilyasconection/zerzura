@@ -5,7 +5,7 @@
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
@@ -178,6 +178,14 @@ pub enum ElementAction {
     Select,
 }
 
+/// What is written somewhere, in the order it is read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Writing {
+    pub text: String,
+    /// There is more of it.
+    pub is_cut: bool,
+}
+
 /// Rows from top to bottom, 4 bytes per pixel: blue, green, red, unused.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Image {
@@ -282,6 +290,11 @@ pub trait Input {
     fn key(&self, key: Key, press: Press) -> Result<()>;
     /// One character, independent of the keyboard layout.
     fn character(&self, character: char) -> Result<()>;
+    /// How long ago a person last used the mouse or the keyboard, also from another device through a remote desktop program.
+    /// What was sent from here does not count. `None` when the system does not tell.
+    fn person_seen(&self) -> Result<Option<Duration>>;
+    /// Somebody took the mouse just now. The system may not be able to tell that from what was sent from here.
+    fn notice_person(&self) {}
 }
 
 pub trait Elements {
@@ -292,6 +305,13 @@ pub trait Elements {
     /// Where the element is now. Fails with `Stale` when it is gone.
     fn locate(&self, element: ElementId) -> Result<Rect>;
     fn act(&self, element: ElementId, action: &ElementAction) -> Result<()>;
+    /// Does what a click on the element does, without the mouse, or opens it. Returns within a few seconds and tells whether
+    /// the app is done with it: a dialog that comes up can keep it busy until somebody answers. Fails with `Unsupported`
+    /// before anything was done when the element cannot be pressed like this.
+    fn press(&self, element: ElementId) -> Result<bool>;
+    /// The text of an element, or of what a window is mostly about, as one piece and up to this many characters. Nothing when
+    /// the app has it only in parts. What is in a password field is left out, and asking for one itself fails with `Denied`.
+    fn text(&self, root: Root, most: usize) -> Result<Option<Writing>>;
     fn focused(&self) -> Result<Option<Element>>;
     /// The element as it is now, then what it lies in, one after the other up to its window. Much cheaper than
     /// reading the window. Fails with `Stale` when it is gone. Nothing is kept: these ids cannot be used, and

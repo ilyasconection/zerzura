@@ -110,7 +110,7 @@ impl Updates {
         is_newer(&release.version, &self.running).then_some(release)
     }
 
-    /// Asks the user when there is something new, once for each version. Takes as long as the answer.
+    /// Asks the user when there is something new, until there is an answer for that version. Takes as long as the answer.
     pub fn look(&self, hub: &Hub) {
         let Some(Release { version, sha256 }) = self.release() else { return };
         if *lock(&self.offered) == version {
@@ -138,6 +138,10 @@ impl Updates {
         let Ok(answer) = hub.ask(&question, &self.ending) else { return later() };
         let accepted = matches!(&answer, Answer::Choice { choice, .. } if choice == strings.install);
         hub.log(json!({ "event": "update-offered", "version": version, "accepted": accepted }));
+        if answer == Answer::TimedOut {
+            // Most likely nobody was there to see it.
+            later();
+        }
         if accepted && let Err(e) = self.installer.start(&program, &sha256) {
             hub.log(json!({ "event": "update-failed", "version": version, "reason": e.message }));
             later();

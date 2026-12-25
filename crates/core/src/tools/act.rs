@@ -35,7 +35,14 @@ A no is final: do not look for another way.",
                     "window_id": number,
                     "button": { "enum": ["left", "right", "middle"] },
                     "count": { "type": "integer", "description": "2 for a double click" },
+                    "hold": { "type": "string", "description": "Keys held meanwhile: ctrl, shift, alt or ctrl+shift. ctrl selects one more" },
                 }),
+                &[],
+            ),
+            Tool::new::<Hover>(
+                "desktop_hover",
+                "Move the mouse over an element or place and leave it there, for a menu or hint that opens like that. Does not click.",
+                json!({ "ref_id": reference, "x": number, "y": number, "window_id": number }),
                 &[],
             ),
             Tool::new::<Type>(
@@ -73,8 +80,8 @@ A no is final: do not look for another way.",
             ),
             Tool::new::<Act>(
                 "desktop_act",
-                "Do something with an element that needs no mouse.",
-                json!({ "ref_id": reference, "action": { "enum": ["focus", "expand", "collapse", "select", "scroll_into_view"] } }),
+                "Do something with an element without the mouse. press does what a click does, also when something covers it.",
+                json!({ "ref_id": reference, "action": { "enum": ["press", "focus", "expand", "collapse", "select", "scroll_into_view"] } }),
                 &["ref_id", "action"],
             ),
         ],
@@ -424,6 +431,33 @@ enum Button {
     Middle,
 }
 
+/// Keys that are down during a click.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Hold {
+    /// Such as `ctrl+shift`.
+    Joined(String),
+    Each(Vec<String>),
+}
+
+impl Hold {
+    fn keys(&self) -> Result<Vec<Key>> {
+        let names: Vec<&str> = match self {
+            Self::Joined(names) => names.split('+').collect(),
+            Self::Each(names) => names.iter().map(String::as_str).collect(),
+        };
+        let mut keys = Vec::new();
+        for name in names {
+            match Combo::from_str(name).ok().as_ref().map(|combo| &combo.0[..]) {
+                Some([key @ (Key::Control | Key::Shift | Key::Alt)]) if keys.contains(key) => {}
+                Some([key @ (Key::Control | Key::Shift | Key::Alt)]) => keys.push(*key),
+                _ => return Err(invalid(format!("hold takes only ctrl, shift and alt, such as ctrl or ctrl+shift, and not {name:?}."))),
+            }
+        }
+        Ok(keys)
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Click {
@@ -433,6 +467,67 @@ struct Click {
     window_id: Option<u64>,
     button: Option<Button>,
     count: Option<u32>,
+    hold: Option<Hold>,
+}
+
+impl Click {
+    fn button(&self) -> MouseButton {
+        match self.button {
+            None | Some(Button::Left) => MouseButton::Left,
+            Some(Button::Right) => MouseButton::Right,
+            Some(Button::Middle) => MouseButton::Middle,
+        }
+    }
+    fn keys(&self) -> Result<Vec<Key>> {
+        self.hold.as_ref().map_or_else(|| Ok(Vec::new()), Hold::keys)
+    }
+}
+
+/// What a click there does, however it is made. A key that is held can make it do what another button does, such as open a tab,
+/// so both count.
+fn subject_of_click(
+    call: &Call,
+    window: Option<WindowId>,
+    path: Option<&[Element]>,
+    aim: Option<Point>,
+    button: MouseButton,
+    is_double: bool,
+    is_held: bool,
+) -> Result<Subject> {
+    let effect = match (path, button) {
+        (Some(path), MouseButton::Left) => match effect_of_left(call, window, path, aim, is_double)? {
+            Some(None) if is_held => effect_of_other(call, window, path)?,
+            effect => effect,
+        },
+        (_, MouseButton::Right | MouseButton::Middle) => effect_of_other(call, window, path.unwrap_or_default())?,
+        (None, _) => None,
+    };
+    let (unread, found) = (path.is_none() || effect.is_none(), effect.flatten());
+    // The list below the address holds what was typed, and a click there goes to it too.
+    let script = match (window, call.focused()) {
+        (Some(window), Some(focused)) if found.is_none() && !unread => effect_of_script(call, window, Goal::Focus, Some(&focused), "")?,
+        _ => None,
+    };
+    Ok(Subject { unread, ..subject(window, path, found.or(script)) })
+}
+
+/// Brings the window that is named to the front, and tells it and what is at the place now. That has to be the same window.
+fn enter_at(call: &Call, window_id: Option<u64>, at: Point) -> Result<(Option<WindowId>, Option<WindowId>)> {
+    let window = window_id.map(|id| call.window(Some(id), None)).transpose()?;
+    if let Some(window) = window {
+        call.enter(window)?;
+    }
+    // Only now is there what will be clicked.
+    let there = call.platform().window_at(at)?;
+    match window {
+        Some(_) if there != window => {
+            let message = format!("Something else covers {},{} of that window. Nothing was clicked. Take a screenshot.", at.x, at.y);
+            return Err(Error::new(ErrorKind::Covered, message));
+        }
+        Some(_) => {}
+        None => call.is_still_there(there)?,
+    }
+    Ok((window, there))
 }
 
 impl Task for Click {
@@ -440,6 +535,7 @@ impl Task for Click {
         if self.count.is_some_and(|count| !(1..=3).contains(&count)) {
             return Err(invalid("count must be 1 to 3."));
         }
+        self.keys()?;
         aim(self.ref_id.as_ref(), self.x, self.y).map(drop)
     }
     fn subject(&self, call: &Call) -> Result<Subject> {
@@ -461,46 +557,25 @@ impl Task for Click {
             }
         };
         let aim = self.x.zip(self.y).map(|(x, y)| Point { x, y });
-        let effect = match (&path, self.button) {
-            (Some(path), None | Some(Button::Left)) => effect_of_left(call, window, path, aim, self.count.is_some_and(|count| count > 1))?,
-            (_, Some(Button::Right | Button::Middle)) => effect_of_other(call, window, path.as_deref().unwrap_or_default())?,
-            (None, _) => None,
-        };
-        let (unread, found) = (path.is_none() || effect.is_none(), effect.flatten());
-        Ok(Subject { unread, ..subject(window, path.as_deref(), found) })
+        let is_double = self.count.is_some_and(|count| count > 1);
+        subject_of_click(call, window, path.as_deref(), aim, self.button(), is_double, !self.keys()?.is_empty())
     }
     fn run(self, call: &Call) -> Result<Output> {
-        let button = match self.button {
-            None | Some(Button::Left) => MouseButton::Left,
-            Some(Button::Right) => MouseButton::Right,
-            Some(Button::Middle) => MouseButton::Middle,
-        };
+        let (button, keys) = (self.button(), self.keys()?);
+        // With a key held, it can open a tab like the middle button, and more is refused for that one.
+        let deed = Deed::Click(if button == MouseButton::Left && !keys.is_empty() { MouseButton::Middle } else { button });
         let count = self.count.unwrap_or(1);
         match aim(self.ref_id.as_ref(), self.x, self.y)? {
             Aim::Element(reference) => {
                 let (window, element) = call.session.element(reference)?;
-                call.hub.platform.check_deed(Some(window), Deed::Click(button), Goal::Element(element.id))?;
+                call.hub.platform.check_deed(Some(window), deed, Goal::Element(element.id))?;
                 call.named(window);
-                call.hand().click(window, &element, button, count)?;
+                call.hand().click_holding(window, &element, button, count, &keys)?;
             }
             Aim::Place(at) => {
-                let window = self.window_id.map(|id| call.window(Some(id), None)).transpose()?;
-                if let Some(window) = window {
-                    call.enter(window)?;
-                }
-                // Only now is there what will be clicked.
-                let there = call.platform().window_at(at)?;
-                match window {
-                    Some(_) if there != window => {
-                        let message =
-                            format!("Something else covers {},{} of that window. Nothing was clicked. Take a screenshot.", at.x, at.y);
-                        return Err(Error::new(ErrorKind::Covered, message));
-                    }
-                    Some(_) => {}
-                    None => call.not_anothers(there)?,
-                }
-                call.hub.platform.check_deed(there, Deed::Click(button), Goal::Place(at))?;
-                call.hand().click_at(window, at, button, count)?;
+                let (window, there) = enter_at(call, self.window_id, at)?;
+                call.hub.platform.check_deed(there, deed, Goal::Place(at))?;
+                call.hand().click_at_holding(window, at, button, count, &keys)?;
             }
         }
         if count == 1 {
@@ -510,6 +585,50 @@ impl Task for Click {
             remember_click(call);
         }
         Ok(Output::text("Clicked."))
+    }
+}
+
+/// How long the pointer has to rest before Windows shows a hint, and a little more.
+const TO_REST: Duration = Duration::from_millis(600);
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Hover {
+    ref_id: Option<String>,
+    x: Option<i32>,
+    y: Option<i32>,
+    window_id: Option<u64>,
+}
+
+impl Task for Hover {
+    fn check(&self) -> Result<()> {
+        aim(self.ref_id.as_ref(), self.x, self.y).map(drop)
+    }
+    /// Nothing is done with what lies there, so the user is not asked. It only must be what the assistant means.
+    fn subject(&self, call: &Call) -> Result<Subject> {
+        let window = match aim(self.ref_id.as_ref(), self.x, self.y)? {
+            Aim::Element(reference) => Some(as_it_is(call, reference)?.0),
+            Aim::Place(at) => self.window_id.map_or_else(|| window_at(call, at), |id| call.window(Some(id), None).map(Some))?,
+        };
+        Ok(Subject { window, ..Subject::default() })
+    }
+    fn run(self, call: &Call) -> Result<Output> {
+        // It opens the next menu from an entry of one, which a click could do too.
+        match aim(self.ref_id.as_ref(), self.x, self.y)? {
+            Aim::Element(reference) => {
+                let (window, element) = call.session.element(reference)?;
+                call.hub.platform.check_deed(Some(window), Deed::Hover, Goal::Element(element.id))?;
+                call.named(window);
+                call.hand().hover(window, &element)?;
+            }
+            Aim::Place(at) => {
+                let (window, there) = enter_at(call, self.window_id, at)?;
+                call.hub.platform.check_deed(there, Deed::Hover, Goal::Place(at))?;
+                call.hand().hover_at(window, at)?;
+            }
+        }
+        call.cancel.sleep(TO_REST)?;
+        Ok(Output::text("The mouse is there now."))
     }
 }
 
@@ -605,7 +724,7 @@ impl Task for Type {
             }
             None => {
                 let window = call.platform().foreground()?;
-                call.not_anothers(window)?;
+                call.keys_are_not_anothers(window)?;
                 call.hub.platform.check_deed(window, Deed::Type(&self.text), Goal::Focus)?;
             }
         }
@@ -786,7 +905,7 @@ impl Task for Press {
         let combo = Combo::from_str(&self.combo)?;
         let window = self.enter(call)?;
         if self.window_id.is_none() {
-            call.not_anothers(window)?;
+            call.keys_are_not_anothers(window)?;
         }
         let holds = |key: Key| combo.0.iter().rev().skip(1).any(|held| *held == key);
         let last = combo.0.last().copied();
@@ -832,7 +951,7 @@ fn reach(call: &Call, aim: Aim) -> Result<Point> {
     match aim {
         Aim::Element(reference) => middle(call, reference).map(|(_, at)| at),
         Aim::Place(at) => {
-            call.not_anothers(call.platform().window_at(at)?)?;
+            call.is_still_there(call.platform().window_at(at)?)?;
             Ok(at)
         }
     }
@@ -953,6 +1072,7 @@ impl Task for Drag {
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Action {
+    Press,
     Focus,
     Expand,
     Collapse,
@@ -967,9 +1087,32 @@ struct Act {
     action: Action,
 }
 
+/// Does what a click does, so the same is checked before.
+fn press(call: &Call, window: WindowId, element: &Element) -> Result<Output> {
+    let guard = &call.hub.platform;
+    guard.check_deed(Some(window), Deed::Click(MouseButton::Left), Goal::Element(element.id))?;
+    // An entry closes its menu. Whatever else is pressed without the mouse leaves an open menu as it is.
+    let is_entry = element.role == Role::MenuItem
+        && if_readable(call.platform().path(element.id))?.is_some_and(|path| mode::page_around(&path).is_none());
+    call.reveal(window, element)?;
+    call.check()?;
+    let is_done = call.hand().press_element(window, element.id)?;
+    if is_entry {
+        guard.clicked();
+    }
+    Ok(Output::text(match is_done {
+        true => "Pressed.",
+        false => "Pressed, but the app is still busy with it, most often because it shows a dialog. Look at the screen before you go on.",
+    }))
+}
+
 impl Task for Act {
     fn subject(&self, call: &Call) -> Result<Subject> {
         let (window, path) = as_it_is(call, &self.ref_id)?;
+        if let Action::Press = self.action {
+            // Apps open a file or a program when its entry is pressed like this, as a double click does.
+            return subject_of_click(call, Some(window), path.as_deref(), None, MouseButton::Left, true, false);
+        }
         let known = path.as_deref().unwrap_or_default();
         let mut found = own_folder(call, known).map(|name| Found { effect: Effect::Security, name });
         if found.is_some() && !shows_files(call, call.details(window)?.as_ref())? {
@@ -980,6 +1123,7 @@ impl Task for Act {
     fn run(self, call: &Call) -> Result<Output> {
         let (window, element) = call.session.element(&self.ref_id)?;
         let action = match self.action {
+            Action::Press => return press(call, window, &element),
             Action::Focus => ElementAction::Focus,
             Action::Expand => ElementAction::Expand,
             Action::Collapse => ElementAction::Collapse,

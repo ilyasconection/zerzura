@@ -68,7 +68,12 @@ impl Task for Batch {
             }
         }
         call.limit_waiting(MOST_WAITING);
-        Ok(run(call, steps, self.keep_going, |step| step.run(call)))
+        Ok(run(call, steps, self.keep_going, |step| {
+            if step.access() == Access::Act {
+                call.next_step()?;
+            }
+            step.run(call)
+        }))
     }
 }
 
@@ -89,8 +94,8 @@ pub(super) fn run<S>(call: &Call, steps: Vec<(&'static str, S)>, keep_going: boo
             });
         }
         output.is_error |= done.is_error;
-        // A stop and a no from the user end everything.
-        let ends = matches!(problem, Some(ErrorKind::Stopped | ErrorKind::Denied)) || call.cancel.is_cancelled();
+        // A stop and a no from the user end everything, and so does a user who is at work.
+        let ends = matches!(problem, Some(ErrorKind::Stopped | ErrorKind::Denied | ErrorKind::InUse)) || call.cancel.is_cancelled();
         if done.is_error && (!keep_going || ends) {
             if number < count {
                 output.parts.push(Part::Text(format!("Not done: {} more.", count - number)));
@@ -129,6 +134,8 @@ mod tests {
             source: None,
             hold: Duration::ZERO,
             idle: Duration::ZERO,
+            in_use: Duration::ZERO,
+            in_use_wait: Duration::ZERO,
             silence: Duration::ZERO,
             show_in_remote: "auto".into(),
             mode: Mode::Bypass,

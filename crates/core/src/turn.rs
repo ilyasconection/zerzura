@@ -26,6 +26,8 @@ pub struct Turn {
     turns: Turns,
     ticket: u64,
     others: bool,
+    /// Who had the screen before.
+    before: Option<String>,
 }
 
 impl Turns {
@@ -37,7 +39,7 @@ impl Turns {
         q.next += 1;
         q.tickets.push_back(ticket);
         // Dropping it on the way out leaves the queue, also when cancelled.
-        let mut turn = Turn { turns: self.clone(), ticket, others: false };
+        let mut turn = Turn { turns: self.clone(), ticket, others: false, before: None };
         loop {
             if let Err(stopped) = cancel.check() {
                 drop(q);
@@ -45,7 +47,7 @@ impl Turns {
             }
             if q.tickets.front() == Some(&ticket) {
                 turn.others = q.last.as_deref().is_some_and(|last| last != session);
-                q.last = Some(session.to_owned());
+                turn.before = q.last.replace(session.to_owned());
                 return Ok(turn);
             }
             q = changed.wait_timeout(q, LOOK_AGAIN).unwrap_or_else(|poisoned| poisoned.into_inner()).0;
@@ -62,6 +64,11 @@ impl Turn {
     /// Whether another session had the screen just before, so another window may be in front.
     pub fn follows_another(&self) -> bool {
         self.others
+    }
+
+    /// For a turn in which nothing was done, so the screen is still as the one before left it.
+    pub fn give_back(mut self) {
+        lock(&self.turns.0.0).last = self.before.take();
     }
 }
 
@@ -155,6 +162,18 @@ mod tests {
         assert!(!turns.was_last("a"));
         assert!(take("a"));
         assert!(turns.was_last("a"));
+    }
+
+    #[test]
+    fn a_turn_that_was_not_used_leaves_no_trace() {
+        let turns = Turns::default();
+        let take = |session| turns.take(session, &Cancel::new()).unwrap();
+        take("a").give_back();
+        assert!(!take("b").follows_another());
+        take("a").give_back();
+        assert!(turns.was_last("b"));
+        assert!(!take("b").follows_another());
+        assert!(take("a").follows_another());
     }
 
     #[test]

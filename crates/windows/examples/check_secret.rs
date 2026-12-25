@@ -292,6 +292,8 @@ mod check {
             is_at(element: ElementId, at: Point) -> Result<bool>;
             locate(element: ElementId) -> Result<Rect>;
             act(element: ElementId, action: &ElementAction) -> Result<()>;
+            press(element: ElementId) -> Result<bool>;
+            text(root: Root, most: usize) -> Result<Option<Writing>>;
             focused() -> Result<Option<Element>>;
             path(element: ElementId) -> Result<Vec<Element>>;
             path_at(at: Point) -> Result<Vec<Element>>;
@@ -347,6 +349,9 @@ mod check {
     }
 
     impl Input for Careful {
+        fn person_seen(&self) -> Result<Option<Duration>> {
+            self.desktop.person_seen()
+        }
         fn pointer(&self) -> Result<Point> {
             self.desktop.pointer()
         }

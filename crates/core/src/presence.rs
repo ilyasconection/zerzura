@@ -40,6 +40,17 @@ pub enum Answer {
     TimedOut,
 }
 
+impl Answer {
+    /// The button that was pressed, and what the user wrote. Empty when there is none.
+    pub fn parts(&self) -> (&str, &str) {
+        match self {
+            Self::Choice { choice, text } => (choice, text.as_deref().unwrap_or_default().trim()),
+            Self::Text(text) => ("", text.trim()),
+            Self::Closed | Self::TimedOut => ("", ""),
+        }
+    }
+}
+
 pub type StopHandler = Arc<dyn Fn() + Send + Sync>;
 
 /// One implementation per system, made outside this crate.
@@ -142,6 +153,12 @@ pub struct Keep {
     session: String,
 }
 
+/// The session waits for the user until this is dropped.
+pub struct Resting<'a> {
+    light: &'a Light,
+    session: String,
+}
+
 /// The user is being asked until this is dropped.
 pub struct Asking<'a>(&'a Light);
 
@@ -214,6 +231,17 @@ impl Light {
         Keep { shared: self.0.clone(), session: session.to_owned() }
     }
 
+    /// For a call that only waits until the user is done, so the button does not show that something goes on.
+    pub fn rest(&self, session: &str) -> Resting<'_> {
+        self.change(|board| {
+            if let Some(hold) = board.holds.get_mut(session) {
+                hold.running = hold.running.saturating_sub(1);
+                hold.kept += 1;
+            }
+        });
+        Resting { light: self, session: session.to_owned() }
+    }
+
     /// Shows that an answer is awaited, when that is possible.
     pub fn ask(&self) -> Asking<'_> {
         self.change(|board| {
@@ -257,6 +285,17 @@ impl Drop for Busy<'_> {
             if let Some(hold) = board.holds.get_mut(&self.session) {
                 hold.running = hold.running.saturating_sub(1);
                 hold.until = Some(Instant::now() + hold_for);
+            }
+        });
+    }
+}
+
+impl Drop for Resting<'_> {
+    fn drop(&mut self) {
+        self.light.change(|board| {
+            if let Some(hold) = board.holds.get_mut(&self.session) {
+                hold.kept = hold.kept.saturating_sub(1);
+                hold.running += 1;
             }
         });
     }

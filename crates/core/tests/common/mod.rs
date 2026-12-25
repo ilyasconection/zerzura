@@ -34,6 +34,8 @@ pub struct Setup {
     more_tools: fn() -> Vec<Group>,
     /// How long a connection may stay silent, from the next restart on.
     pub silence: Duration,
+    /// How long a call waits for the user to be done, from the next restart on.
+    pub in_use_wait: Duration,
 }
 
 pub struct Reply {
@@ -94,8 +96,17 @@ impl Setup {
         config.as_object_mut().unwrap().extend(settings.as_object().unwrap().clone());
         fs::write(dir.join("config.json"), config.to_string()).unwrap();
         let (desktop, user) = (Arc::new(desktop()), Arc::new(Pretend::default()));
-        let mut setup =
-            Self { dir, desktop, user, hub: None, server: None, next: AtomicU64::new(1), more_tools, silence: Duration::from_secs(30) };
+        let mut setup = Self {
+            dir,
+            desktop,
+            user,
+            hub: None,
+            server: None,
+            next: AtomicU64::new(1),
+            more_tools,
+            silence: Duration::from_secs(30),
+            in_use_wait: Duration::from_secs(600),
+        };
         setup.restart();
         setup
     }
@@ -106,12 +117,19 @@ impl Setup {
         let mut config = Config::load(&self.dir.join("config.json")).unwrap();
         assert_eq!(config.silence, Duration::from_secs(30));
         config.silence = self.silence;
+        assert_eq!(config.in_use_wait, Duration::from_secs(600));
+        config.in_use_wait = self.in_use_wait;
         // The owner agreed to what the settings say.
         config.mode = Mode::from_setting(&self.settings()["mode"]);
         let groups = tools::all().into_iter().chain((self.more_tools)()).collect();
         let hub = Hub::new(config, self.desktop.clone(), self.user.clone(), groups);
         self.hub = Some(hub.clone());
         self.server = Some(Server::start(hub, TcpListener::bind("127.0.0.1:0").unwrap()).unwrap());
+    }
+
+    /// Ends the server, as when it is updated.
+    pub fn go_down(&mut self) {
+        (self.server, self.hub) = (None, None);
     }
 
     fn settings(&self) -> Value {
