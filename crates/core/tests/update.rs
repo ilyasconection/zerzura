@@ -5,7 +5,7 @@ mod common;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::{Setup, wait_for};
 use serde_json::json;
@@ -95,6 +95,29 @@ fn a_new_version_is_offered_once_and_installed_after_a_click() {
     source.setup.user.answer(click("Install"));
     source.look();
     assert_eq!(*source.started.all.lock().unwrap(), [(source.folder.join("zerzura.exe"), fingerprint_of_new())]);
+}
+
+#[test]
+fn the_click_on_install_is_no_use_of_the_computer() {
+    let touched = |source: &Source, ago: Duration| source.setup.desktop.change(|d| d.person = Instant::now().checked_sub(ago));
+    let mut source = Source::new(false);
+    touched(&source, Duration::from_secs(3600));
+    source.publish("3.1.0", "new");
+    source.setup.user.answer(click("Install"));
+    source.look();
+    touched(&source, Duration::ZERO);
+    source.setup.restart();
+    let session = source.setup.open();
+    let save = |source: &Source| {
+        let reference = source.setup.find(&session, 1, "Save");
+        source.setup.call(&session, "desktop_act", json!({ "ref_id": reference, "action": "focus" }))
+    };
+    assert!(!save(&source).is_error);
+    assert_eq!(source.offers().len(), 1, "nobody was asked");
+    std::thread::sleep(Duration::from_millis(1100));
+    touched(&source, Duration::ZERO);
+    source.setup.user.answer(click("Don't"));
+    assert!(save(&source).is_error, "what comes later counts");
 }
 
 #[test]

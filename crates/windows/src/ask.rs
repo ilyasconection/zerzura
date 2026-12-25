@@ -413,9 +413,9 @@ mod live {
     use std::cell::{Cell, RefCell};
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::rc::Rc;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicIsize, Ordering};
     use std::sync::mpsc::{self, RecvTimeoutError};
+    use std::sync::{Arc, Mutex, PoisonError};
     use std::thread;
 
     use windows::Win32::Foundation::*;
@@ -499,6 +499,8 @@ mod live {
     struct End {
         over: Cancel,
         window: AtomicIsize,
+        /// What the user has written so far.
+        words: Mutex<String>,
     }
 
     struct TakeAway(Arc<End>);
@@ -534,7 +536,10 @@ mod live {
         let name = thread::Builder::new().name("question".into());
         name.spawn(begin).map_err(|error| Error::new(ErrorKind::Failed, format!("Its thread did not start: {error}.")))?;
         loop {
-            cancel.check()?;
+            if cancel.is_cancelled() {
+                let words = end.0.words.lock().unwrap_or_else(PoisonError::into_inner).trim().to_owned();
+                return if words.is_empty() { Err(Error::stopped()) } else { Ok(Answer::Text(words)) };
+            }
             match told.recv_timeout(Duration::from_millis(20)) {
                 Ok(result) => return result,
                 Err(RecvTimeoutError::Timeout) if Instant::now() < deadline => {}
@@ -1036,6 +1041,7 @@ mod live {
                 return;
             }
             if self.by_user.get() {
+                self.end.words.lock().unwrap_or_else(PoisonError::into_inner).clone_from(&found);
                 self.view.borrow_mut().typed = found;
                 self.refresh();
                 let _ = unsafe { InvalidateRect(Some(self.field), None, true) };

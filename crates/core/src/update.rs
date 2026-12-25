@@ -134,6 +134,7 @@ impl Updates {
             read_aloud: false,
             timeout: Duration::from_secs(300),
         };
+        let before = hub.person.last_seen(&*hub.platform).ok().flatten();
         // Fails while the assistant is asking something, and when the server ends.
         let Ok(answer) = hub.ask(&question, &self.ending) else { return later() };
         let accepted = matches!(&answer, Answer::Choice { choice, .. } if choice == strings.install);
@@ -141,6 +142,9 @@ impl Updates {
         if answer == Answer::TimedOut {
             // Most likely nobody was there to see it.
             later();
+        }
+        if accepted {
+            hub.person.answered_before_restart(before);
         }
         if accepted && let Err(e) = self.installer.start(&program, &sha256) {
             hub.log(json!({ "event": "update-failed", "version": version, "reason": e.message }));

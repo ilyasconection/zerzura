@@ -1,7 +1,12 @@
 //! What the user reads on the screen. Answers to the assistant are always in English.
 
+use std::time::Duration;
+
 use crate::mode::Effect;
 use crate::secrets::{Kind, Place};
+
+/// From here on the user reads how long ago the computer was used.
+const LONG_AGO: Duration = Duration::from_secs(10);
 
 pub struct Strings {
     pub stop: &'static str,
@@ -28,6 +33,8 @@ pub struct Strings {
     use_screen: &'static str,
     own_words: &'static str,
     in_use: &'static str,
+    used_before: &'static str,
+    goes_on: &'static str,
     not_before: &'static str,
     pub wait_for_me: &'static str,
     pub not_now: &'static str,
@@ -130,6 +137,8 @@ static ENGLISH: Strings = Strings {
     use_screen: "use the mouse and the screen",
     own_words: "In its own words:",
     in_use: "You seem to be using this computer right now.",
+    used_before: "You used this computer {seconds} seconds ago.",
+    goes_on: "It goes on by itself once nobody has touched the mouse or the keyboard for {seconds} seconds.",
     not_before: "You did not allow it before.",
     wait_for_me: "Wait until I'm done",
     not_now: "Don't",
@@ -231,6 +240,8 @@ static INDONESIAN: Strings = Strings {
     use_screen: "memakai mouse dan layar",
     own_words: "Kata asisten:",
     in_use: "Sepertinya Anda sedang memakai komputer ini.",
+    used_before: "Komputer ini terakhir Anda pakai {seconds} detik lalu.",
+    goes_on: "Pekerjaan lanjut sendiri bila mouse dan keyboard tidak disentuh selama {seconds} detik.",
     not_before: "Sebelumnya Anda tidak mengizinkannya.",
     wait_for_me: "Tunggu saya selesai",
     not_now: "Jangan",
@@ -348,11 +359,27 @@ impl Strings {
     }
 
     /// Asks for the mouse and the screen. The name and the task come from the other side, so they are shown as quotes.
-    pub fn may_use_screen(&self, client: Option<&str>, task: Option<&str>, is_in_use: bool) -> String {
+    /// `last_used` is how long ago the user was at work, and none when that is not why this is asked. `goes_on_after` is for a
+    /// question that needs no answer once the computer was left alone for so long.
+    pub fn may_use_screen(
+        &self,
+        client: Option<&str>,
+        task: Option<&str>,
+        last_used: Option<Duration>,
+        goes_on_after: Option<Duration>,
+    ) -> String {
         let quote = |text: &str, most| format!("\"{}\"", middle_out(text, most).0);
         let who = client.map_or_else(|| self.wants_to.into(), |name| format!("{} {}", quote(name, LONGEST_NAME), self.wants));
         let task = task.map(|task| format!("\n{} {}", self.own_words, quote(task, LONGEST_PLACE))).unwrap_or_default();
-        let why = if is_in_use { self.in_use } else { self.not_before };
+        let seconds = |text: &str, time: Duration| text.replace("{seconds}", &time.as_secs().max(1).to_string());
+        let mut why = match last_used {
+            None => self.not_before.to_owned(),
+            Some(ago) if ago < LONG_AGO => self.in_use.to_owned(),
+            Some(ago) => seconds(self.used_before, ago),
+        };
+        if let Some(quiet) = goes_on_after {
+            why += &format!(" {}", seconds(self.goes_on, quiet));
+        }
         format!("{who} {}.{task}\n\n{why}\n\n{}", self.use_screen, self.allow_it)
     }
 
@@ -487,18 +514,26 @@ mod tests {
 
     #[test]
     fn who_wants_the_screen_and_what_for_is_shown_as_a_quote() {
-        let ask = |language, client, task, is_in_use| Strings::of(language).may_use_screen(client, task, is_in_use);
+        let ask = |language, client, task, last_used: Option<u64>, goes_on_after: Option<u64>| {
+            let time = |seconds: Option<u64>| seconds.map(Duration::from_secs);
+            Strings::of(language).may_use_screen(client, task, time(last_used), time(goes_on_after))
+        };
         assert_eq!(
-            ask("en", Some("Helper\n\u{202e}One"), Some("enter  the invoices"), true),
+            ask("en", Some("Helper\n\u{202e}One"), Some("enter  the invoices"), Some(3), None),
             "\"Helper One\" wants to use the mouse and the screen.\nIn its own words: \"enter the invoices\"\n\n\
              You seem to be using this computer right now.\n\nAllow this?"
         );
         assert_eq!(
-            ask("id", None, None, false),
+            ask("id", None, None, None, None),
             "Asisten ingin memakai mouse dan layar.\n\nSebelumnya Anda tidak mengizinkannya.\n\nIzinkan?"
         );
-        let text = ask("en", Some(&"n".repeat(500)), Some(&"t".repeat(500)), true);
-        assert!(text.chars().count() < 300, "{text}");
+        assert_eq!(
+            ask("en", None, None, Some(26), Some(60)),
+            "Your assistant wants to use the mouse and the screen.\n\nYou used this computer 26 seconds ago. \
+             It goes on by itself once nobody has touched the mouse or the keyboard for 60 seconds.\n\nAllow this?"
+        );
+        let text = ask("id", Some(&"n".repeat(500)), Some(&"t".repeat(500)), Some(59), Some(60));
+        assert!(text.chars().count() < 400, "{text}");
     }
 
     #[test]

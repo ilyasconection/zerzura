@@ -67,7 +67,8 @@ pub trait Presence: Send + Sync {
     fn moving_area(&self) -> Option<Rect> {
         None
     }
-    /// Returns after `question.timeout` at the latest, and at once when cancelled.
+    /// Returns after `question.timeout` at the latest, and at once when cancelled. Words that the user had begun to write come
+    /// back as `Answer::Text` then, because they are most likely no yes.
     fn ask(&self, question: &Question, cancel: &Cancel) -> Result<Answer>;
 }
 
@@ -397,6 +398,7 @@ struct Inside {
     broken: bool,
     questions: Vec<Question>,
     answers: std::collections::VecDeque<Answer>,
+    words: String,
 }
 
 #[cfg(any(test, feature = "fake"))]
@@ -415,6 +417,10 @@ impl Pretend {
     pub fn answer(&self, answer: Answer) {
         lock(&self.inner).answers.push_back(answer);
         self.answered.notify_all();
+    }
+    /// Into the field of the question that is open, without sending it.
+    pub fn write(&self, words: &str) {
+        lock(&self.inner).words = words.into();
     }
     pub fn shown(&self) -> Vec<State> {
         lock(&self.inner).shown.clone()
@@ -446,6 +452,9 @@ impl Presence for Pretend {
         let mut inner = lock(&self.inner);
         inner.questions.push(question.clone());
         loop {
+            if cancel.is_cancelled() && !inner.words.is_empty() {
+                return Ok(Answer::Text(std::mem::take(&mut inner.words)));
+            }
             cancel.check()?;
             if let Some(answer) = inner.answers.pop_front() {
                 return Ok(answer);

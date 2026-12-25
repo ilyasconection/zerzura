@@ -414,6 +414,8 @@ impl Hub {
         let before = self.person.last_seen(&*self.platform).ok().flatten();
         let open = || Err(Error::new(ErrorKind::Failed, "Another question is still waiting for an answer."));
         let answer = self.ask_if_free(question, cancel).unwrap_or_else(open)?;
+        // Half an answer can come back then.
+        cancel.check()?;
         if answer != Answer::TimedOut {
             self.person.answered(before);
         }

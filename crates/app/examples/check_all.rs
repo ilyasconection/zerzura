@@ -201,6 +201,25 @@ mod check {
         held
     }
 
+    /// The card goes away by itself when the computer is left alone, and then the work goes on.
+    fn left_alone(program: &Path, folder: &Path, token: &str) -> Result<String, String> {
+        let port = TcpListener::bind("127.0.0.1:0").and_then(|free| free.local_addr()).map_err(|e| e.to_string())?.port();
+        let file = folder.join("left-alone.json");
+        let settings = json!({ "tokenFile": folder.join("token"), "port": port, "language": "id", "mode": "safe", "buttonSeconds": 3, "inUseSeconds": 4 });
+        fs::write(&file, settings.to_string()).map_err(|e| e.to_string())?;
+        let (mut child, _) = start(program, &file)?;
+        let answer = Client::open(port, token).and_then(|(client, _)| {
+            press_nothing();
+            client.call("desktop_start", json!({ "task": "uji coba, tidak perlu dijawab" }))
+        });
+        let _ = child.kill();
+        let _ = child.wait();
+        let answer = answer?;
+        let is_right = !answer.is_error && (3_500..9_000).contains(&answer.ms);
+        let text = format!("{} ms, {}", answer.ms, answer.text);
+        if is_right { Ok(text) } else { Err(format!("it did not go on as it should: {text}")) }
+    }
+
     /// The ref of the first line that holds the text.
     fn reference(lines: &str, text: &str) -> Result<String, String> {
         let line = lines.lines().find(|line| line.contains(text)).ok_or_else(|| format!("nothing with {text}"))?;
@@ -321,6 +340,7 @@ mod check {
         report.check("without Zerzura it says what to do", text.contains("not installed"), text);
 
         report.check("somebody at the computer is asked first", true, &while_in_use(&program, folder, &token)?);
+        report.check("it goes on once the computer was left alone", true, &left_alone(&program, folder, &token)?);
 
         let launched = client.done("desktop_launch", json!({ "app": "calc" }))?;
         let window: u64 = launched

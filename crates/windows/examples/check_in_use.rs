@@ -146,7 +146,12 @@ mod check {
         }
         let strings = Strings::of("en");
         let question = Question {
-            text: strings.may_use_screen(Some("Example"), Some("enter the invoices"), true),
+            text: strings.may_use_screen(
+                Some("Example"),
+                Some("enter the invoices"),
+                Some(Duration::from_secs(26)),
+                Some(Duration::from_secs(60)),
+            ),
             choices: vec![strings.allow.into(), strings.wait_for_me.into(), strings.not_now.into()],
             allow_text: true,
             read_aloud: false,

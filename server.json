@@ -4,12 +4,12 @@
   "title": "Zerzura",
   "description": "Work in Windows desktop apps with mouse, keyboard and screen. Asks first while you use the PC.",
   "repository": { "url": "https://github.com/ilyasconection/zerzura", "source": "github" },
-  "version": "3.3.0",
+  "version": "3.3.1",
   "packages": [
     {
       "registryType": "mcpb",
-      "identifier": "https://github.com/ilyasconection/zerzura/releases/download/v3.3.0/zerzura.mcpb",
-      "fileSha256": "669e4192345671d4742a504e4e5f4f1f7e0832ad70461d3b41a823551db67b20",
+      "identifier": "https://github.com/ilyasconection/zerzura/releases/download/v3.3.1/zerzura.mcpb",
+      "fileSha256": "610520cadea5c7bc04c082dedff80ba310ac7595d79af1e4611844b5e616a2ab",
       "transport": { "type": "stdio" }
     }
   ]

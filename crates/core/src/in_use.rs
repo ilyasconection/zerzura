@@ -8,7 +8,8 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{Value, json};
 
@@ -22,6 +23,8 @@ use crate::{Cancel, Error, ErrorKind, Result, lock};
 const TIME_TO_ANSWER: Duration = Duration::from_secs(120);
 /// How soon a waiting call notices that the check was switched off, or that another question is over.
 const LOOK_AGAIN: Duration = Duration::from_millis(500);
+/// How soon an open question notices the same. Its call also waits this long after an answer.
+const WATCH: Duration = Duration::from_millis(50);
 /// The hand is still on the mouse right after an answer.
 const AFTER_AN_ANSWER: Duration = Duration::from_secs(1);
 
@@ -80,17 +83,48 @@ struct Answered {
     before: Option<Instant>,
 }
 
+impl Answered {
+    /// `before` is what [`Person::last_seen`] said when the question came up.
+    fn now(before: Option<Instant>) -> Self {
+        Self { until: Instant::now() + AFTER_AN_ANSWER, before }
+    }
+
+    /// For the next start, which has another clock. In milliseconds.
+    fn write(&self) -> Value {
+        let (now, today) = (Instant::now(), since_1970());
+        let date =
+            |at: Instant| (today + at.saturating_duration_since(now)).saturating_sub(now.saturating_duration_since(at)).as_millis() as u64;
+        json!({ "until": date(self.until), "before": self.before.map(date) })
+    }
+
+    /// `None` as well when the clock was set back, because then this would hide what the user does now.
+    fn read(kept: &Value) -> Option<Self> {
+        let (now, today) = (Instant::now(), since_1970());
+        let instant = |date: &Value| {
+            let date = Duration::from_millis(date.as_u64()?);
+            let ahead = date.saturating_sub(today);
+            if ahead > AFTER_AN_ANSWER { None } else { (now + ahead).checked_sub(today.saturating_sub(date)) }
+        };
+        Some(Self { until: instant(&kept["until"])?, before: instant(&kept["before"]) })
+    }
+}
+
+fn since_1970() -> Duration {
+    SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default()
+}
+
 impl Person {
     pub fn new(config: &Config) -> Self {
         let file = config.data_dir.join("in-use.json");
         let kept: Option<Value> = fs::read_to_string(&file).ok().and_then(|text| serde_json::from_str(&text).ok());
-        let asks_first = kept.is_none_or(|kept| kept["askFirst"] != false);
+        let asks_first = kept.as_ref().is_none_or(|kept| kept["askFirst"] != false);
+        let answered = kept.and_then(|kept| Answered::read(&kept["answered"]));
         Self {
             quiet: config.in_use,
             longest_wait: config.in_use_wait,
             file,
             asks_first: AtomicBool::new(asks_first),
-            answered: Mutex::default(),
+            answered: Mutex::new(answered),
         }
     }
 
@@ -110,9 +144,13 @@ impl Person {
         })
     }
 
-    /// `before` is what [`Person::last_seen`] said when the question came up.
     pub fn answered(&self, before: Option<Instant>) {
-        *lock(&self.answered) = Some(Answered { until: Instant::now() + AFTER_AN_ANSWER, before });
+        *lock(&self.answered) = Some(Answered::now(before));
+    }
+
+    /// The same for an answer after which Zerzura starts anew.
+    pub fn answered_before_restart(&self, before: Option<Instant>) {
+        let _ = self.write(self.asks_first.load(Ordering::Acquire), Some(&Answered::now(before)));
     }
 
     /// How long until the computer is free, when nobody touches it anymore. `None` when it is free.
@@ -121,9 +159,9 @@ impl Person {
         Ok(last.and_then(|last| self.quiet.checked_sub(last.elapsed())).filter(|left| !left.is_zero()))
     }
 
-    fn write(&self, asks_first: bool) -> std::io::Result<()> {
+    fn write(&self, asks_first: bool, answered: Option<&Answered>) -> std::io::Result<()> {
         let new = self.file.with_extension("json.new");
-        fs::write(&new, json!({ "askFirst": asks_first }).to_string())?;
+        fs::write(&new, json!({ "askFirst": asks_first, "answered": answered.map(Answered::write) }).to_string())?;
         fs::rename(&new, &self.file)
     }
 }
@@ -214,20 +252,53 @@ pub(crate) fn pass(hub: &Hub, session: &Session, cancel: &Cancel, held_up: &Cell
     result
 }
 
-/// `None` when another question is still open. A yes and a wish to wait are remembered, everything else is an error.
+/// `None` when another question is still open. A yes and a wish to wait are remembered. When nobody answers and nobody touches
+/// the computer either, the question goes away as soon as the computer counts as free. Everything else is an error.
 fn ask(hub: &Hub, session: &Session, cancel: &Cancel, is_in_use: bool, left: Duration) -> Option<Result<()>> {
     let strings = hub.strings;
-    let task = lock(&session.permission).task.clone();
+    let (task, must_ask) = {
+        let permission = lock(&session.permission);
+        (permission.task.clone(), permission.must_ask)
+    };
+    let before = hub.person.last_seen(&*hub.platform).ok().flatten();
+    // After a no, silence is not enough.
+    let goes_on = is_in_use && !must_ask;
+    let idle = before.map(|before| before.elapsed());
+    let last_used = is_in_use.then(|| idle.unwrap_or_default());
     let question = Question {
-        text: strings.may_use_screen(session.client(), task.as_deref(), is_in_use),
+        text: strings.may_use_screen(session.client(), task.as_deref(), last_used, goes_on.then_some(hub.person.quiet)),
         choices: vec![strings.allow.into(), strings.wait_for_me.into(), strings.not_now.into()],
         allow_text: true,
         read_aloud: false,
         timeout: TIME_TO_ANSWER.min(left),
     };
-    let before = hub.person.last_seen(&*hub.platform).ok().flatten();
-    let answer = match hub.ask_if_free(&question, cancel)? {
+    let (closing, is_answered, is_free) = (Cancel::new(), AtomicBool::new(false), AtomicBool::new(false));
+    let answer = thread::scope(|scope| {
+        scope.spawn(|| {
+            while !is_answered.load(Ordering::Acquire) {
+                let is_over = cancel.sleep(WATCH).is_err();
+                let now_free = !hub.person.is_watched() || goes_on && matches!(hub.person.time_left(&*hub.platform), Ok(None));
+                if is_over || now_free {
+                    is_free.store(!is_over, Ordering::Release);
+                    return closing.cancel();
+                }
+            }
+        });
+        let answer = hub.ask_if_free(&question, &closing);
+        is_answered.store(true, Ordering::Release);
+        answer
+    })?;
+    let log = |word: &str| {
+        let seconds = idle.map(|idle| idle.as_secs());
+        hub.log(json!({ "session": session.short_id(), "event": "in-use", "answer": word, "last_used_seconds": seconds }));
+    };
+    let answer = match answer {
+        _ if cancel.is_cancelled() => return Some(Err(Error::stopped())),
         Ok(answer) => answer,
+        Err(e) if e.kind == ErrorKind::Stopped && is_free.load(Ordering::Acquire) => {
+            log("left");
+            return Some(Ok(()));
+        }
         Err(e) if e.kind == ErrorKind::Stopped => return Some(Err(e)),
         Err(e) => return Some(Err(in_use(&format!("The user must be asked first, but could not be: {}", e.message)))),
     };
@@ -260,7 +331,7 @@ fn ask(hub: &Hub, session: &Session, cancel: &Cancel, is_in_use: bool, left: Dur
     };
     permission.refusals += u64::from(result.is_err());
     drop(permission);
-    hub.log(json!({ "session": session.short_id(), "event": "in-use", "answer": word }));
+    log(word);
     Some(result)
 }
 
@@ -277,7 +348,7 @@ impl Hub {
     /// Counts at once, also for a call that is waiting, and after a restart.
     pub fn ask_first(&self, asks_first: bool) {
         self.person.asks_first.store(asks_first, Ordering::Release);
-        let is_kept = self.person.write(asks_first).is_ok();
+        let is_kept = self.person.write(asks_first, None).is_ok();
         self.log(json!({ "event": "in-use-switched", "on": asks_first, "kept": is_kept }));
     }
 }

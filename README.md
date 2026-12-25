@@ -100,7 +100,7 @@ the mouse or the keyboard in the last 60 seconds.
 | Allow | The assistant works until it is done, or takes a longer break |
 | Wait until I'm done | It goes on by itself when nobody has used the computer for 60 seconds |
 | Don't | It does nothing, and has to ask again before its next step |
-| Nothing | It does nothing, and looks again later |
+| Nothing | It goes on by itself once nobody has touched the mouse or the keyboard for 60 seconds. As long as you keep using them, it does nothing |
 
 This works in Safe and in Bypass. Looking at a window and copying files goes on without a question, because that leaves your
 mouse alone. What you do through a remote desktop program counts as well.
@@ -549,7 +549,7 @@ To build for Windows on Linux, add `--target x86_64-pc-windows-gnu` to the secon
 | `skills/zerzura` | The guide for the assistant |
 
 To release a version, raise `version` in `Cargo.toml` and put two files in the source folder: `zerzura.exe`, and
-`zerzura.json` with `{"version": "3.3.0", "sha256": "<of zerzura.exe>"}`. The next time a client connects, an installed copy
+`zerzura.json` with `{"version": "3.3.1", "sha256": "<of zerzura.exe>"}`. The next time a client connects, an installed copy
 offers the update.
 
 ## License

@@ -73,7 +73,8 @@ fn the_user_is_asked_once_and_a_yes_holds() {
     assert!(questions[0].allow_text && questions[0].timeout <= Duration::from_secs(120));
     assert_eq!(
         questions[0].text,
-        "Your assistant wants to use the mouse and the screen.\n\nYou seem to be using this computer right now.\n\nAllow this?"
+        "Your assistant wants to use the mouse and the screen.\n\nYou seem to be using this computer right now. \
+         It goes on by itself once nobody has touched the mouse or the keyboard for 60 seconds.\n\nAllow this?"
     );
     assert_eq!(answers(&setup), ["allow"]);
 }
@@ -223,6 +224,88 @@ fn it_waits_until_the_user_is_done_and_then_goes_on_without_another_question() {
     assert!(!save(&setup, &session).is_error);
     assert!(started.elapsed() >= Duration::from_millis(350));
     assert_eq!((asked(&setup), answers(&setup)), (1, vec![json!("wait")]));
+}
+
+#[test]
+fn an_open_question_goes_away_once_the_computer_was_left_alone() {
+    let setup = busy(0.4);
+    let session = setup.open();
+    let reference = setup.find(&session, 1, "Save");
+    let works = AtomicBool::new(true);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            while works.load(Ordering::Relaxed) {
+                touch(&setup);
+                thread::sleep(Duration::from_millis(10));
+            }
+        });
+        let call = scope.spawn(|| setup.call(&session, "desktop_act", json!({ "ref_id": reference, "action": "focus" })));
+        wait_for("the question", || asked(&setup) == 1);
+        thread::sleep(Duration::from_millis(700));
+        assert!(!call.is_finished() && setup.actions().is_empty(), "every touch starts the time anew");
+        works.store(false, Ordering::Relaxed);
+        let ended = Instant::now();
+        assert!(!call.join().unwrap().is_error);
+        assert!(ended.elapsed() >= Duration::from_millis(350), "{:?}", ended.elapsed());
+    });
+    assert_eq!((asked(&setup), answers(&setup)), (1, vec![json!("left")]));
+    // That was no yes.
+    touch(&setup);
+    setup.user.answer(click(ALLOW));
+    assert!(!save(&setup, &session).is_error);
+    assert_eq!(asked(&setup), 2);
+}
+
+#[test]
+fn after_a_no_it_is_not_enough_to_leave_the_computer_alone() {
+    let mut setup = busy(0.3);
+    setup.in_use_wait = Duration::from_millis(900);
+    setup.restart();
+    let session = setup.open();
+    touch(&setup);
+    setup.user.answer(click(DONT));
+    assert!(save(&setup, &session).text.starts_with("DENIED"));
+    touch(&setup);
+    let error = save(&setup, &session).text;
+    assert!(error.starts_with("IN_USE"), "{error}");
+    assert!(setup.actions().is_empty());
+    let questions = setup.user.questions();
+    assert!(questions[0].text.contains("by itself") && !questions[1].text.contains("by itself"), "{}", questions[1].text);
+}
+
+#[test]
+fn half_an_answer_is_passed_on_and_is_no_yes() {
+    let setup = busy(0.3);
+    let session = setup.open();
+    setup.user.write("only after lunch");
+    let error = save(&setup, &session).text;
+    assert!(error.starts_with("DENIED") && error.contains("only after lunch"), "{error}");
+    assert!(setup.actions().is_empty());
+}
+
+#[test]
+fn an_open_question_goes_away_when_asking_is_switched_off() {
+    let setup = busy(60.0);
+    let session = setup.open();
+    let reference = setup.find(&session, 1, "Save");
+    thread::scope(|scope| {
+        let call = scope.spawn(|| setup.call(&session, "desktop_act", json!({ "ref_id": reference, "action": "focus" })));
+        wait_for("the question", || asked(&setup) == 1);
+        setup.hub.as_ref().unwrap().ask_first(false);
+        assert!(!call.join().unwrap().is_error);
+    });
+}
+
+#[test]
+fn the_log_tells_how_long_ago_the_user_was_there() {
+    let setup = busy(60.0);
+    let session = setup.open();
+    setup.desktop.change(|d| d.person = Instant::now().checked_sub(Duration::from_secs(26)));
+    setup.user.answer(click(ALLOW));
+    assert!(!save(&setup, &session).is_error);
+    let line = setup.log().into_iter().find(|line| line["event"] == "in-use").unwrap();
+    assert_eq!(line["last_used_seconds"], 26, "{line}");
+    assert!(setup.user.questions()[0].text.contains("26 seconds ago"));
 }
 
 #[test]
